@@ -23,13 +23,17 @@ export function repairPushes(rounds, observations = {}) {
         red: red || (incomplete ? null : false),
         failedChecks: checks.filter(failed).map(checkKey),
         threads: observation?.threads ?? [],
+        confirmedThreads: observation?.confirmedThreads ?? [],
+        reopenedThreads: observation?.reopenedThreads ?? [],
       };
     });
 }
 
-export function recurred(previous, current) {
-  return Boolean(previous && (current.threads.some((id) => previous.threads.includes(id))
-    || current.failedChecks.some((name) => previous.failedChecks.includes(name))));
+export function recurred(previous, current, ignoreChecks = []) {
+  return Boolean(current.reopenedThreads.length || (previous && (
+    current.confirmedThreads.some((id) => previous.threads.includes(id))
+    || current.failedChecks.some((key) => !ignoreChecks.some((pattern) => pattern.test(JSON.parse(key)[0]))
+      && previous.failedChecks.includes(key)))));
 }
 
 function settings(config = {}) {
@@ -43,6 +47,7 @@ function settings(config = {}) {
 export function decideGuard({ rounds, pushes, orders = [], receipts = {}, state, config }) {
   if (state?.classification !== '要修' || state.halted) return null;
   const { checkpointAfter, swapAfterRedPushes, stopAfter } = settings(config);
+  const ignoreChecks = config?.ignoreChecks ?? [];
   const resumeIndex = rounds.findLastIndex(({ type }) => type === 'resume');
   const resume = rounds[resumeIndex];
   const cycleIds = new Set(rounds.slice(resumeIndex + 1).map(({ id }) => id));
@@ -51,14 +56,16 @@ export function decideGuard({ rounds, pushes, orders = [], receipts = {}, state,
   if (!latest || latest.head !== state.head) return null;
 
   const result = (type, reason) => ({ type, reason, pushId: latest.id, cycle: resume?.id ?? 'initial' });
-  if (cycle.length >= stopAfter) return result('stop_and_notify', `已修复推送 ${cycle.length} 次，仍要修`);
+  if (cycle.length >= stopAfter) {
+    return result('stop_and_notify', `已修复推送 ${cycle.length} 次，仍要修`);
+  }
 
   const swap = orders.find(({ type }) => type === 'swap');
   const swapAttempted = state.guard?.swapped === true || ['created', 'failed'].includes(receipts[swap?.id]?.result);
   const boundary = cycle.findIndex(({ id }) => id === swap?.payload?.push_id);
   const candidates = cycle.slice(boundary + 1);
   const reds = candidates.slice(-swapAfterRedPushes);
-  if (recurred(candidates.at(-2), candidates.at(-1) ?? latest)
+  if ((candidates.length > 0 && recurred(candidates.at(-2), latest, ignoreChecks))
     || (reds.length === swapAfterRedPushes && reds.every(({ red }) => red))) {
     if (swapAttempted) return result('stop_and_notify', '尝试换人后仍复发或连续改红');
     if (!swap) return result('swap', '同一问题复发或连续改红');

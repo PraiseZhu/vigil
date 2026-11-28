@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { REPO } from '../pulls.mjs';
+import { check, REPO, thread } from '../pulls.mjs';
 
 export const PR = `${REPO}#1`;
 export const head = (index) => index.toString(16).padStart(40, '0');
@@ -12,6 +12,19 @@ export function push(index, before = [], after = []) {
     id: `push:${index}`, pr: PR, type: 'push', at: at(index), before_head: head(index - 1),
     after_head: head(index), before_classification: '要修', before_required_checks: before, after_required_checks: after,
   };
+}
+
+export function reviewProgress() {
+  const repairCount = 5;
+  return Array.from({ length: repairCount + 1 }, (_, index) => ({
+    minute: index * 12,
+    head: head(index),
+    checks: [check('review-pr (integration)', 'FAILURE')],
+    threads: Array.from({ length: index + 1 }, (_, previous) => ({
+      ...thread('P2: adjust this', { resolved: previous < index - 1 || (index === repairCount && previous < index) }),
+      id: `review-${previous}`,
+    })),
+  }));
 }
 
 export function fixture(t) {

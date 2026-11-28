@@ -5,13 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { readFollower, writeFollower } from './bin/followers.mjs';
-import { makeOrder, readOrders, readReceipt, writeOrder } from './bin/outbox.mjs';
+import { makeOrder, markDelivered, readOrders, readReceipt, writeOrder } from './bin/outbox.mjs';
 import { loadProfile } from './bin/profile.mjs';
 import { coverage } from './bin/stages/coverage.mjs';
 import { applyAck } from './bin/steward-ack.mjs';
 import { lookupOwner } from './bin/steward-owner.mjs';
 import { runSteward } from './bin/steward.mjs';
 import { withPrLock, writePr } from './bin/state.mjs';
+import { BASE, check, connection, fixtureClient, pull, row } from './fixtures/pulls.mjs';
 
 const REPO = 'example-org/example-repo';
 const PR = `${REPO}#7`;
@@ -71,6 +72,178 @@ function setup(t) {
 function fact(number = 7, overrides = {}) {
   return { ...recorded, pr: `${REPO}#${number}`, repo: REPO, number, ...overrides };
 }
+
+test('503 SC5–SC8 replay: two PRs wait three hours for a base fix; dependency and running checks also pause idle timers', async (t) => {
+  for (const reason of ['base_failure', 'dependency', 'running_check']) {
+    const { stateDir, profile, orders, ack } = setup(t);
+    const numbers = reason === 'base_failure' ? [7, 8] : [7];
+    let waiting = true;
+    const client = fixtureClient({
+      listed: numbers.map((number) => row(number)),
+      get: (repo, number) => pull(number, {
+        body: reason === 'dependency' ? '合并顺序：等 #12 合入后' : '',
+        checks: [check('unit', 'FAILURE'), ...(reason === 'running_check' && waiting
+          ? [check('build', null, { status: number === 7 ? 'QUEUED' : 'IN_PROGRESS' })] : [])],
+      }),
+      getState: (repo, number) => {
+        assert.deepEqual([repo, number], [REPO, 12]);
+        return waiting ? 'open' : 'closed';
+      },
+      getBase: (repo, branch) => {
+        assert.deepEqual([repo, branch], [REPO, 'main']);
+        return { oid: waiting ? BASE : NEXT, statusCheckRollup: { contexts: connection([
+          check('unit', reason === 'base_failure' && waiting ? 'FAILURE' : 'SUCCESS'),
+        ]) } };
+      },
+    });
+    const tick = (minute) => runSteward({ command: 'tick', profile, client, now: () => at(minute), log: () => {} });
+    for (const number of numbers) writeFollower(stateDir, `${REPO}#${number}`, { ...original, status: 'online' });
+    const beforeReminder = [];
+    for (const minute of [0, 30, 60, 179]) {
+      const result = await tick(minute);
+      beforeReminder.push({ minute, orders: orders(), reasons: result.prs.map(({ waitReasons }) => waitReasons) });
+    }
+    assert.equal(beforeReminder[2].orders.filter(({ type }) => type === 'notify_human').length, 0,
+      `${reason} at 60 minutes`);
+    for (const step of beforeReminder) {
+      assert.deepEqual(step.orders, [], `${reason} at ${step.minute} minutes`);
+      assert.deepEqual(step.reasons, numbers.map(() => [reason]));
+    }
+    await tick(180);
+    assert.equal(orders('nudge').length, numbers.length);
+    for (const order of orders('nudge')) await ack(order, 'delivered', 180);
+    await tick(219);
+    assert.equal(orders('nudge').length, numbers.length);
+    assert.equal(orders('notify_human').length, 0);
+    waiting = false;
+    await tick(220);
+    await tick(249);
+    assert.equal(orders('nudge').length, numbers.length);
+    await tick(250);
+    assert.equal(orders('nudge').length, numbers.length * 2);
+    await tick(279);
+    assert.equal(orders('notify_human').length, 0);
+    await tick(280);
+    assert.equal(orders('notify_human').length, numbers.length);
+  }
+});
+
+test('503 SC6: a PR with only an in-progress required check is also reminded once', async (t) => {
+  const { stateDir, profile, orders } = setup(t);
+  writeFollower(stateDir, PR, { ...original, status: 'online' });
+  const client = fixtureClient({ listed: [row(7)], get: () => pull(7, {
+    checks: [check('build', null, { status: 'IN_PROGRESS' })],
+  }) });
+  for (const minute of [0, 60, 180, 240]) {
+    const result = await runSteward({ command: 'tick', profile, client, now: () => at(minute), log: () => {} });
+    assert.equal(result.prs[0].classification, '等待中');
+    assert.equal(orders('nudge').length, minute < 180 ? 0 : 1);
+    assert.equal(orders('notify_human').length, 0);
+  }
+});
+
+test('503 SC8/SC10: failed wait reads log once per scan tick and do not mask true idle or offline', async (t) => {
+  const { stateDir, profile, orders, log } = setup(t);
+  const client = fixtureClient({ listed: [row(7)], get: () => pull(7, { checks: [check('unit', 'FAILURE')] }),
+    getBase: () => { throw new Error('base checks unavailable'); } });
+  const tick = (minute) => runSteward({ command: 'tick', profile, client, now: () => at(minute),
+    log: (line) => log.push(line) });
+  writeFollower(stateDir, PR, { ...original, status: 'online' });
+  await tick(0);
+  const result = await tick(60);
+  assert.equal(result.prs[0].classification, '要修');
+  assert.deepEqual(result.prs[0].waitReasons, []);
+  assert.equal(orders('notify_human').length, 1);
+  assert.equal(log.filter((line) => line.includes('等待事实读取失败') && line.includes('base checks unavailable')).length, 2);
+  writeFollower(stateDir, PR, { ...original, status: 'offline', offline_at: at(60).toISOString() });
+  await tick(74);
+  assert.equal(orders('takeover').length, 0);
+  await tick(75);
+  assert.equal(orders('takeover').length, 1);
+});
+
+for (const classification of ['要修', '等待中']) {
+  test(`503 SC8: waiting retains the follower probe and 15-minute takeover (${classification})`, async (t) => {
+    const { stateDir, tick, orders, ack } = setup(t);
+    const waiting = fact(7, { classification, waitReasons: ['running_check'] });
+    writeFollower(stateDir, PR, { ...original, status: 'following' });
+    await tick(0, waiting);
+    await tick(4, waiting);
+    assert.equal(orders('check_follower').length, 0);
+    await tick(5, waiting);
+    assert.equal(orders('check_follower').length, 1);
+    await tick(6, waiting);
+    assert.equal(orders('check_follower').length, 1);
+    await ack(orders('check_follower')[0], 'offline', 6);
+    await tick(20, waiting);
+    assert.equal(orders('takeover').length, 0);
+    await tick(21, waiting);
+    await tick(22, waiting);
+    assert.equal(orders('takeover').length, 1);
+    assert.equal(orders('notify_human').length, 0);
+  });
+}
+
+test('503 SC8: waiting keeps probe retries, timeout and replacement after gone', async (t) => {
+  const { stateDir, tick, orders, ack } = setup(t);
+  const waiting = fact(7, { classification: '等待中', waitReasons: ['running_check'] });
+  writeFollower(stateDir, PR, { ...original, status: 'following' });
+  await tick(0, waiting);
+  await tick(5, waiting);
+  assert.equal(orders('check_follower').length, 1);
+  await markDelivered(stateDir, orders('check_follower')[0].id);
+  for (const [minute, attempt] of [[15, 2], [25, 3]]) {
+    await tick(minute, waiting);
+    await tick(minute + 1, waiting);
+    const retry = orders('check_follower').find((order) => order.payload.attempt === attempt);
+    assert.ok(retry, `retry ${attempt}`);
+    await markDelivered(stateDir, retry.id);
+  }
+  await tick(35, waiting);
+  await tick(36, waiting);
+  assert.equal(orders('notify_human').length, 1);
+  assert.match(orders('notify_human')[0].reason, /check_follower .*仍无回执/);
+  await ack(orders('check_follower').find((order) => order.payload.attempt === 3), 'gone', 36);
+  assert.equal(readFollower(stateDir, PR), null);
+  await tick(37, waiting);
+  await tick(38, waiting);
+  assert.equal(orders('ensure_follower').length, 1);
+});
+
+test('503 SC9: profile validates three positive minute settings and stage uses them', async (t) => {
+  const { stateDir, profile, orders, tick } = setup(t);
+  const file = path.join(stateDir, '..', 'profile.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(profile.policies[REPO].coverage, { nudgeMinutes: 30, notifyMinutes: 60, waitNudgeMinutes: 180 });
+  for (const field of ['nudgeMinutes', 'notifyMinutes', 'waitNudgeMinutes']) {
+    for (const invalid of [0, -1, 1.5, null, '10']) {
+      config.policies[REPO].coverage = { [field]: invalid };
+      fs.writeFileSync(file, JSON.stringify(config));
+      assert.throws(() => loadProfile({ file }), new RegExp(`coverage\\.${field}`));
+    }
+  }
+  config.policies[REPO].guard = { ignoreChecks: ['['] };
+  config.policies[REPO].coverage = { nudgeMinutes: 3, notifyMinutes: 6, waitNudgeMinutes: 9 };
+  fs.writeFileSync(file, JSON.stringify(config));
+  assert.throws(() => loadProfile({ file }), /guard\.ignoreChecks/);
+  config.policies[REPO].guard.ignoreChecks = ['^review-pr'];
+  fs.writeFileSync(file, JSON.stringify(config));
+  Object.assign(profile, loadProfile({ file }));
+  assert.equal(profile.policies[REPO].guard.ignoreChecks[0].test('review-pr (integration)'), true);
+  writeFollower(stateDir, PR, { ...original, status: 'online' });
+  await tick(0, fact(7, { waitReasons: ['dependency'] }));
+  await tick(8, fact(7, { waitReasons: ['dependency'] }));
+  assert.equal(orders('nudge').length, 0);
+  await tick(9, fact(7, { waitReasons: ['dependency'] }));
+  assert.equal(orders('nudge').length, 1);
+  await tick(10, fact());
+  await tick(13, fact());
+  assert.equal(orders('nudge').length, 2);
+  await tick(15, fact());
+  assert.equal(orders('notify_human').length, 0);
+  await tick(16, fact());
+  assert.equal(orders('notify_human').length, 1);
+});
 
 for (const type of ['check_follower', 'nudge']) {
   test(`rule 5: ${type} gone allows exactly one fresh ensure on the same head`, async (t) => {
