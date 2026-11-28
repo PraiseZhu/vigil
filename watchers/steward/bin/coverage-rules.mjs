@@ -134,6 +134,11 @@ function blockerActions(fact, pr, head, orders, follower) {
     .map(({ key, reason, payload }) => ({ type: 'forward_blocker', dedupeKey: key, reason, payload }));
 }
 
+export function isFollowerRecoveryOrder(order, lostFollowerOrder) {
+  return order?.type === 'check_follower' || order?.type === 'takeover'
+    || (order?.type === 'ensure_follower' && Boolean(lostFollowerOrder));
+}
+
 export function decideCoverage({
   fact, state = {}, follower = null, orders = [], receipts = new Set(), now = new Date(),
   settings: overrides = {}, presenceAvailable = false,
@@ -146,7 +151,9 @@ export function decideCoverage({
   if ((!repair && !waiting) || state?.halted === true || !/^[a-f0-9]{40}$/.test(head)) return [];
 
   const waitEnded = timestamp(state.coverage?.wait_ended_at);
+  const lostFollowerOrder = state.coverage?.lost_follower_order;
   const retryOrders = orders.filter((order) => {
+    if (!repair && order.type !== 'notify_human' && !isFollowerRecoveryOrder(order, lostFollowerOrder)) return false;
     if (order.type !== 'nudge') return true;
     const key = orderKey(order);
     const root = order.payload?.retryRoot;
@@ -154,16 +161,15 @@ export function decideCoverage({
     return !key?.startsWith('wait:nudge:') && !orderKey(original)?.startsWith('wait:nudge:')
       && !waiting && (!waitEnded || timestamp(original?.created_at) >= waitEnded);
   });
-  const actions = repair ? retryActions({ orders: retryOrders, receipts, pr, head, now, settings }) : [];
+  const actions = retryActions({ orders: retryOrders, receipts, pr, head, now, settings });
   const activityAt = latestFollowerActivity(fact, follower);
   const enteredAt = timestamp(state?.coverage?.entered_at ?? fact?.observed_at ?? now);
 
   if (!follower) {
-    if (!repair) return actions;
-    const dedupeKey = state.coverage?.lost_follower_order
-      ? `ensure:after:${state.coverage.lost_follower_order}` : 'ensure';
+    if (!repair && !lostFollowerOrder) return actions;
+    const dedupeKey = lostFollowerOrder ? `ensure:after:${lostFollowerOrder}` : 'ensure';
     if (!hasOrder(orders, { pr, type: 'ensure_follower', head, dedupeKey })) {
-      actions.push({ type: 'ensure_follower', dedupeKey, reason: '要修 PR 没有跟进方',
+      actions.push({ type: 'ensure_follower', dedupeKey, reason: repair ? '要修 PR 没有跟进方' : '等待中的 PR 跟进方已消失',
         payload: { pr: fact.pr, repo: fact.repo, number: fact.number, reasons: fact.reasons ?? [] } });
     }
     return actions;
@@ -178,7 +184,7 @@ export function decideCoverage({
   const lastMovement = Math.max(followCycle, activityAt ?? 0);
   if (status === 'offline') {
     const offlineAt = timestamp(follower.offline_at ?? now);
-    if (repair && minutesSince(offlineAt, now) >= settings.offlineTakeoverMinutes
+    if (minutesSince(offlineAt, now) >= settings.offlineTakeoverMinutes
       && !hasEpisodeOrder(orders, { pr, type: 'takeover', head }, 'takeover', offlineAt)) {
       actions.push({ type: 'takeover', dedupeKey: `takeover:${offlineAt}`, reason: '跟进方离线已满 15 分钟',
         payload: { ...followerPayload, original: follower } });
@@ -210,9 +216,10 @@ export function decideCoverage({
           reason: `跟进方在线但 ${settings.nudgeMinutes} 分钟没有动静`, payload: { ...followerPayload } });
       }
     }
-  } else if (repair && !waiting && minutesSince(Math.max(lastMovement, waitEnded ?? 0), now) >= settings.stallMinutes
+  } else if (minutesSince(Math.max(lastMovement, waitEnded ?? 0), now) >= settings.stallMinutes
     && !hasEpisodeOrder(orders, { pr, type: 'check_follower', head }, 'stall', followCycle)) {
-    actions.push({ type: 'check_follower', dedupeKey: `stall:${followCycle}`, reason: '要修 PR 停滞已满 5 分钟',
+    actions.push({ type: 'check_follower', dedupeKey: `stall:${followCycle}`,
+      reason: waiting ? '等待中的 PR 跟进方状态未确认' : '要修 PR 停滞已满 5 分钟',
       payload: { ...followerPayload } });
   }
 

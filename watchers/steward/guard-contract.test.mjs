@@ -6,6 +6,7 @@ import { makeOrder, readOrders, readReceipt, writeOrder } from './bin/outbox.mjs
 import { loadProfile } from './bin/profile.mjs';
 import { readRounds } from './bin/round-log.mjs';
 import { readPr, withPrLock, writePr } from './bin/state.mjs';
+import { applyAck } from './bin/steward-ack.mjs';
 import { runSteward } from './bin/steward.mjs';
 import { at, fixture, head, PR, reviewProgress } from './fixtures/guard/cases.mjs';
 import { check, fixtureClient, pull, thread, REPO, USER, REVIEWER } from './fixtures/pulls.mjs';
@@ -23,31 +24,49 @@ test('503 SC3 replay: five follow-up pushes, one remaining new thread, checkpoin
   }
 });
 
-test('503 SC2/SC4: only reviewer replies on the current head and observed reopens count', async (t) => {
-  for (const scenario of ['current reviewer', 'previous head', 'PR author', 'reopened']) {
+for (const scenario of ['after the push', 'before the push', 'at the push', 'by the PR author', 'reopened']) {
+  test(`503 SC2/SC4: old review thread with evidence ${scenario}`, async (t) => {
     const { env, stateDir } = fixture(t);
     const profile = loadProfile({ env });
     profile.policies[REPO] = { trustedReviewers: [REVIEWER.login] };
+    const replies = [];
+    const addReply = (minute, author = REVIEWER) => replies.push({
+      id: `reply-${minute}`, body: 'still failing', author,
+      originalCommit: { oid: head(0) }, createdAt: at(minute),
+    });
     const tick = (index, minute, resolved = false) => {
       const discussion = thread('fix this', { resolved });
-      if (index > 0 && scenario !== 'reopened') {
-        discussion.comments.nodes.push({ id: `reply-${index}`, body: 'still failing',
-          author: scenario === 'PR author' ? USER : REVIEWER,
-          originalCommit: { oid: head(scenario === 'previous head' ? index - 1 : index) } });
-        discussion.comments.totalCount += 1;
-      }
+      discussion.comments.nodes.push(...replies.map((reply) => ({ ...reply, commit: { oid: head(index) } })));
+      discussion.comments.totalCount += replies.length;
       return runSteward({ command: 'tick', profile, now: () => new Date(at(minute)), log: () => {},
         client: fixtureClient({ get: () => pull(1, { head: head(index), threads: [discussion] }) }) });
     };
     await tick(0, 0);
-    await tick(1, 1);
-    assert.equal(readOrders(stateDir).some(({ type }) => type === 'swap'), false);
-    await tick(2, 2, scenario === 'reopened');
-    if (scenario === 'reopened') await tick(2, 3);
-    assert.equal(readOrders(stateDir).some(({ type }) => type === 'swap'),
-      ['current reviewer', 'reopened'].includes(scenario), scenario);
-  }
-});
+    await tick(1, 10);
+    if (scenario === 'after the push') addReply(11);
+    if (scenario === 'before the push') addReply(19);
+    if (scenario === 'at the push') addReply(20);
+    await tick(2, 20, scenario === 'reopened');
+    if (scenario === 'after the push') addReply(21);
+    if (scenario === 'by the PR author') addReply(21, USER);
+    await tick(2, 22);
+    const swaps = () => readOrders(stateDir).filter(({ type }) => type === 'swap');
+    assert.equal(swaps().length, ['after the push', 'reopened'].includes(scenario) ? 1 : 0);
+    if (scenario !== 'after the push') return;
+    await applyAck({ stateDir, orderId: swaps()[0].id, result: 'created',
+      device: 'ExampleDevice', session: 'example-session', now: new Date(at(23)) });
+    await tick(3, 30);
+    addReply(31);
+    await tick(3, 32);
+    const stops = () => readOrders(stateDir).filter(({ type }) => type === 'stop_and_notify');
+    assert.equal(stops().length, 0);
+    await tick(4, 40);
+    assert.equal(stops().length, 0);
+    addReply(41);
+    await tick(4, 42);
+    assert.equal(stops().length, 1);
+  });
+}
 
 function cli(command, env, ...args) {
   return spawnSync(process.execPath, [`watchers/steward/bin/${command}.mjs`, ...args], {

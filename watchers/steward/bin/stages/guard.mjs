@@ -15,12 +15,13 @@ function observe(previous, fact, state, rounds, at) {
   const push = rounds.findLast(({ type }) => type === 'push');
   if (push?.after_head === fact.head && push.before_classification === '要修') {
     const existing = observations[push.id];
+    const pushedAt = Date.parse(push.at);
     const blockingThreads = (fact.reasons ?? []).filter(({ code }) => code === 'review_thread').map(({ id }) => id);
     const confirmedThreads = (fact.threads ?? []).filter(({ id, comments }) => {
       if (!blockingThreads.includes(id)) return false;
       const reviewer = actorKey(comments[0]?.author);
       return reviewer && reviewer !== actorKey(fact.author) && comments.slice(1).some((comment) =>
-        comment.originalCommit?.oid === fact.head && actorKey(comment.author) === reviewer);
+        Date.parse(comment.createdAt) > pushedAt && actorKey(comment.author) === reviewer);
     }).map(({ id }) => id);
     const reopenedThreads = blockingThreads.filter((id) =>
       previous?.resolvedThreads?.includes(id) || existing?.reopenedThreads?.includes(id));

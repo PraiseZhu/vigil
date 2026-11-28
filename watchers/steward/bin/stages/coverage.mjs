@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { decideCoverage, latestFollowerActivity } from '../coverage-rules.mjs';
+import { decideCoverage, isFollowerRecoveryOrder, latestFollowerActivity } from '../coverage-rules.mjs';
 import { clearFollower, readFollower, writeFollower } from '../followers.mjs';
 import { probePresence } from '../presence.mjs';
 import { makeOrder, readOrders, readReceipt, writeOrder } from '../outbox.mjs';
@@ -12,12 +12,16 @@ function closed(fact) {
   return fact.classification === '不管' && fact.reasons?.some((reason) => reason.code === 'closed');
 }
 
-function removePending(directory, fact, { waiting = false, onlyIdle = false } = {}) {
+function removePending(directory, fact, { waiting = false, onlyIdle = false, lostFollowerOrder } = {}) {
   const preserveGuard = MANAGED.has(fact.classification);
-  for (const order of readOrders(directory)) {
+  const orders = readOrders(directory);
+  for (const order of orders) {
     if (order.pr !== fact.pr || readReceipt(directory, order.id)) continue;
     if (preserveGuard && ['checkpoint', 'swap', 'stop_and_notify'].includes(order.type)) continue;
     if (waiting && order.type === 'nudge' && order.payload?.dedupeKey?.startsWith('wait:nudge:')) continue;
+    if (waiting && isFollowerRecoveryOrder(order, lostFollowerOrder)) continue;
+    if (waiting && order.type === 'notify_human' && order.payload?.retryRoot
+      && isFollowerRecoveryOrder(orders.find(({ id }) => id === order.payload.retryRoot), lostFollowerOrder)) continue;
     if (onlyIdle && (order.delivered || !['nudge', 'notify_human'].includes(order.type)
       || !(order.payload?.dedupeKey?.startsWith('online:')
         || (order.type === 'nudge' && order.payload?.retryRoot)))) continue;
@@ -100,7 +104,7 @@ async function handleFact({ profile, fact, dryRun, now }) {
   }
 
   const currentHead = fact.head ?? state.head;
-  const enteredAt = previousCoverage.active === true && previousCoverage.head === currentHead
+  const enteredAt = (previousCoverage.active === true || waitStarted) && previousCoverage.head === currentHead
     ? previousCoverage.entered_at : now.toISOString();
   const nextState = { ...state, coverage: {
     ...previousCoverage, ...waitState, active: repair, head: currentHead, entered_at: enteredAt,
@@ -115,7 +119,7 @@ async function handleFact({ profile, fact, dryRun, now }) {
     follower = writeFollower(directory, fact.pr, { ...follower, last_activity_at: new Date(activityAt).toISOString() });
   }
   if (!dryRun) {
-    if (waiting) removePending(directory, fact, { waiting, onlyIdle: repair });
+    if (waiting) removePending(directory, fact, { waiting, onlyIdle: repair, lostFollowerOrder: previousCoverage.lost_follower_order });
     writePr(directory, fact.pr, nextState);
   }
   const orders = readOrders(directory);

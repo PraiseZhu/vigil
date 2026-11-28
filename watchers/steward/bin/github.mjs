@@ -27,7 +27,7 @@ const PULL_QUERY = `query($owner:String!, $repo:String!, $number:Int!) {
       reviewThreads(first:100) { totalCount pageInfo { hasNextPage } nodes {
         id isResolved isOutdated path line
         comments(first:100) { totalCount pageInfo { hasNextPage } nodes {
-          id databaseId body createdAt author { login __typename } originalCommit { oid }
+          id databaseId body createdAt author { login __typename }
         } }
       } }
     }

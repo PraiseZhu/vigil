@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { readFollower, writeFollower } from './bin/followers.mjs';
-import { makeOrder, readOrders, readReceipt, writeOrder } from './bin/outbox.mjs';
+import { makeOrder, markDelivered, readOrders, readReceipt, writeOrder } from './bin/outbox.mjs';
 import { loadProfile } from './bin/profile.mjs';
 import { coverage } from './bin/stages/coverage.mjs';
 import { applyAck } from './bin/steward-ack.mjs';
@@ -160,6 +160,54 @@ test('503 SC8/SC10: failed wait reads log once per scan tick and do not mask tru
   assert.equal(orders('takeover').length, 0);
   await tick(75);
   assert.equal(orders('takeover').length, 1);
+});
+
+for (const classification of ['要修', '等待中']) {
+  test(`503 SC8: waiting retains the follower probe and 15-minute takeover (${classification})`, async (t) => {
+    const { stateDir, tick, orders, ack } = setup(t);
+    const waiting = fact(7, { classification, waitReasons: ['running_check'] });
+    writeFollower(stateDir, PR, { ...original, status: 'following' });
+    await tick(0, waiting);
+    await tick(4, waiting);
+    assert.equal(orders('check_follower').length, 0);
+    await tick(5, waiting);
+    assert.equal(orders('check_follower').length, 1);
+    await tick(6, waiting);
+    assert.equal(orders('check_follower').length, 1);
+    await ack(orders('check_follower')[0], 'offline', 6);
+    await tick(20, waiting);
+    assert.equal(orders('takeover').length, 0);
+    await tick(21, waiting);
+    await tick(22, waiting);
+    assert.equal(orders('takeover').length, 1);
+    assert.equal(orders('notify_human').length, 0);
+  });
+}
+
+test('503 SC8: waiting keeps probe retries, timeout and replacement after gone', async (t) => {
+  const { stateDir, tick, orders, ack } = setup(t);
+  const waiting = fact(7, { classification: '等待中', waitReasons: ['running_check'] });
+  writeFollower(stateDir, PR, { ...original, status: 'following' });
+  await tick(0, waiting);
+  await tick(5, waiting);
+  assert.equal(orders('check_follower').length, 1);
+  await markDelivered(stateDir, orders('check_follower')[0].id);
+  for (const [minute, attempt] of [[15, 2], [25, 3]]) {
+    await tick(minute, waiting);
+    await tick(minute + 1, waiting);
+    const retry = orders('check_follower').find((order) => order.payload.attempt === attempt);
+    assert.ok(retry, `retry ${attempt}`);
+    await markDelivered(stateDir, retry.id);
+  }
+  await tick(35, waiting);
+  await tick(36, waiting);
+  assert.equal(orders('notify_human').length, 1);
+  assert.match(orders('notify_human')[0].reason, /check_follower .*仍无回执/);
+  await ack(orders('check_follower').find((order) => order.payload.attempt === 3), 'gone', 36);
+  assert.equal(readFollower(stateDir, PR), null);
+  await tick(37, waiting);
+  await tick(38, waiting);
+  assert.equal(orders('ensure_follower').length, 1);
 });
 
 test('503 SC9: profile validates three positive minute settings and stage uses them', async (t) => {
