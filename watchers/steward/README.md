@@ -34,7 +34,9 @@ STEWARD_PROFILE=path/to/local-profile.json node watchers/steward/bin/steward.mjs
 
 在线跟进方有三种可核实的等待理由：PR 正文写了「合并顺序：等 #12 合入后」（跨仓可写 `example-org/example-repo#12`）且依赖 PR 尚未关闭；当前提交上已有必需检查排队或运行；失败的必需检查在基础分支最新提交上也失败。等待期间不发在线停滞通知，满等待提醒时间只提醒一次；最后一个理由消失后重新计算普通提醒和通知。等待期间仍会探查状态未确认的跟进方：满 5 分钟发探活，重试、无回执超时、离线满 15 分钟接管或会话消失后重新寻找跟进方都不受等待抑制。读取等待事实失败时记录原因，按没有等待理由处理。尚未出现的检查不算已排队。
 
-守门在第 3 次修复推送仍发一次检查点。旧讨论仍开着并不等于复发：原审查者在新 head 最早的 GitHub 检查时间（检查套件创建、检查开始或状态创建）当秒或之后回复，或巡检看到讨论关闭后重开，才算复发。拿不到检查时间时，以前一次看到旧 head 的巡检时间为下界；此时那一拍间隔内、实际推送前的回复也可能算进来。回复指向的提交不用于判断。默认第 6 次修复推送后仍要修就叫停，即使审查每轮都报新问题、旧讨论仍在陆续关闭。
+守门在第 3 次修复推送仍发一次检查点。旧讨论仍开着并不等于复发：原审查者在时间下界当秒或之后回复，或巡检看到讨论关闭后重开，才算复发。回复指向的提交不用于判断。默认第 6 次修复推送后仍要修就叫停，即使审查每轮都报新问题、旧讨论仍在陆续关闭。
+
+回复时间下界按顺序取第一个有效值：上一拍看到旧 head 的时间（与本轮相差不超过 30 分钟）、新 head 最早的 GitHub 检查时间（检查套件创建、检查开始或状态创建）、本轮观察到推送的时间。走后两条时每拍记录使用哪一条及原因。用上一拍时间可能把实际推送前、最多一拍间隔内的回复算进来。
 
 按账号或组织选身份时，有安装的仓用对应 App 读取事实、关闭讨论串和重跑检查；没有安装的仓仍用本机 `gh` 读取，启用的杂活会跳过并在标准错误说明原因。已配置的 App 若读取失败，不会回退到 `gh`。跨仓按作者搜索没有指定仓，仍用本机 `gh`；若私有仓只对 App 可见，把它明确加入 `repos`。P3 固定回帖仍由本机跟进方的 `gh` 身份发送。
 
@@ -45,7 +47,7 @@ STEWARD_PROFILE=path/to/local-profile.json node watchers/steward/bin/steward.mjs
 以小写 `owner/repo#号` 为 PR 主键，用其 SHA-256 作为文件名。 `state.mjs` 的 `readPr`、`writePr`、`withPrLock` 使用同一键；读取再更新须在同一把 PR 锁内，跨进程争锁失败显式报告。进程被强杀后如有残留锁，只能在确认对应进程已经退出后清除；不要删正在持有的锁。
 
 - `prs/<key>.json`：`pr`、`head`、`classification`、`required_checks`、`observed_at`、`push_sequence`、`halted`。新状态的 `halted` 为 false，后续巡检保留原值。读失败和排除结果不改已确认状态。
-- `rounds/<key>.jsonl`：每行一个事件，`round-log.mjs` 提供 `readRounds(directory, pr)`、`appendRound(directory, pr, event)`。追加须持 PR 锁。 `push` 有 `id`、`type`、`pr`、`at`、`before_head`、`after_head`、`before_classification`、`before_required_checks`、`after_required_checks`。首读/同头不追加。先追加后替换状态，重做同次转换不会重复记。
+- `rounds/<key>.jsonl`：每行一个事件，`round-log.mjs` 提供 `readRounds(directory, pr)`、`appendRound(directory, pr, event)`。追加须持 PR 锁。 `push` 有 `id`、`type`、`pr`、`at`、`before_head`、`after_head`、`before_classification`、`before_observed_at`、`before_required_checks`、`after_required_checks`；旧记录可缺 `before_observed_at`。首读/同头不追加。先追加后替换状态，重做同次转换不会重复记。
 - `outbox/orders/<id>.json`：`{id, type, pr, head, reason, created_at, attempts, delivered, payload}`。用 `makeOrder` 生成：同一 PR、头、类型、`dedupeKey` 得到同一 ID。 `writeOrder` 不覆盖已有指令，`readOrder`、`readOrders` 读回。 `markDelivered` 标记一次投递并增加次数。
 - `outbox/receipts/<id>.json`：`writeReceipt`、`readReceipt` 使用独立回执文件，保留指令结构不变。回执类型必须匹配指令类型。
 

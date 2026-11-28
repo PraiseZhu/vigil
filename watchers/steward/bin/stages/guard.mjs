@@ -6,23 +6,45 @@ import { makeOrder, readOrders, readReceipt, writeOrder } from '../outbox.mjs';
 import { readRounds } from '../round-log.mjs';
 import { atomicJson, prKey, readJson, readPr, storageKey, withPrLock, writePr } from '../state.mjs';
 
+const MAX_OBSERVATION_GAP_MS = 30 * 60_000;
+
 export function guardFile(directory, pr) {
   return path.join(directory, 'guard', `${storageKey(prKey(pr))}.json`);
 }
 
-function observe(previous, fact, state, rounds, at) {
+function replyLowerBound(push, firstCheckAt, pr, log) {
+  const observedAt = Date.parse(push.at);
+  const beforeObservedAt = Date.parse(push.before_observed_at);
+  const gap = observedAt - beforeObservedAt;
+  if (gap >= 0 && gap <= MAX_OBSERVATION_GAP_MS) return beforeObservedAt;
+
+  let reason = '上一拍与本轮观察间隔超 30 分钟';
+  if (!Object.hasOwn(push, 'before_observed_at')) reason = '上一拍观察时间缺字段';
+  else if (push.before_observed_at === null) reason = '上一拍观察时间为空';
+  else if (!Number.isFinite(beforeObservedAt)) reason = '上一拍观察时间无法解析';
+  else if (!Number.isFinite(observedAt)) reason = '本轮观察时间无法解析';
+  else if (gap < 0) reason = '上一拍观察时间晚于本轮';
+  if (Number.isFinite(firstCheckAt)) {
+    log(`守门：${pr} 回复时间下界用第 2 条（GitHub 检查时间）：${reason}`);
+    return firstCheckAt;
+  }
+  log(`守门：${pr} 回复时间下界用第 3 条（本轮观察时间）：${reason}；无检查时间${Number.isFinite(observedAt) ? '' : '，本轮观察时间也无效'}`);
+  return Number.isFinite(observedAt) ? observedAt : null;
+}
+
+function observe(previous, fact, state, rounds, at, log) {
   const observations = { ...previous?.observations };
   const push = rounds.findLast(({ type }) => type === 'push');
   if (push?.after_head === fact.head && push.before_classification === '要修') {
     const existing = observations[push.id];
     const firstCheckAt = Math.min(...[existing?.firstCheckAt, fact.firstCheckAt]
       .map((value) => Date.parse(value)).filter(Number.isFinite));
-    const pushedAt = Number.isFinite(firstCheckAt) ? firstCheckAt : Date.parse(push.before_observed_at);
+    const pushedAt = replyLowerBound(push, firstCheckAt, fact.pr, log);
     const blockingThreads = (fact.reasons ?? []).filter(({ code }) => code === 'review_thread').map(({ id }) => id);
     const confirmedThreads = (fact.threads ?? []).filter(({ id, comments }) => {
       if (!blockingThreads.includes(id)) return false;
       const reviewer = actorKey(comments[0]?.author);
-      return reviewer && reviewer !== actorKey(fact.author) && comments.slice(1).some((comment) =>
+      return pushedAt !== null && reviewer && reviewer !== actorKey(fact.author) && comments.slice(1).some((comment) =>
         Date.parse(comment.createdAt) >= pushedAt && actorKey(comment.author) === reviewer);
     }).map(({ id }) => id);
     const reopenedThreads = blockingThreads.filter((id) =>
@@ -48,7 +70,7 @@ function observe(previous, fact, state, rounds, at) {
     issued: previous?.issued ?? [] };
 }
 
-async function applyGuard(profile, fact, at) {
+async function applyGuard(profile, fact, at, log) {
   const directory = profile.stateDir;
   const state = readPr(directory, fact.pr);
   if (!state || state.head !== fact.head || state.classification !== fact.classification) return;
@@ -56,7 +78,7 @@ async function applyGuard(profile, fact, at) {
   const previous = readJson(file);
   const rounds = readRounds(directory, fact.pr);
   const config = profile.policies?.[fact.repo?.toLowerCase()]?.guard ?? profile.guard;
-  const record = observe(previous, fact, state, rounds, at);
+  const record = observe(previous, fact, state, rounds, at, log);
   if (JSON.stringify(record) !== JSON.stringify(previous)) atomicJson(file, record);
   if (state.halted || fact.classification !== '要修') return;
   const orders = readOrders(directory).filter(({ pr }) => pr === fact.pr);
@@ -93,7 +115,7 @@ export async function guard({ profile, facts, dryRun, log = console.error, now =
   for (const fact of facts) {
     if (['未知', '不管'].includes(fact.classification)) continue;
     try {
-      await withPrLock(profile.stateDir, fact.pr, () => applyGuard(profile, fact, now().toISOString()));
+      await withPrLock(profile.stateDir, fact.pr, () => applyGuard(profile, fact, now().toISOString(), log));
     } catch (error) {
       log(`守门：${fact.pr} 处理失败：${error.message}`);
     }
