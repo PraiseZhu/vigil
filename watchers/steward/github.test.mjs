@@ -60,6 +60,28 @@ test('GitHub errors and truncated search are observable without leaking raw diag
   await assert.rejects(client.getPull(REPO, 1), { message: 'getPull: GitHub GraphQL response incomplete' });
 });
 
+test('503 SC10: dependency state is a REST GET and base checks are a branch-tip GraphQL query', async () => {
+  const tip = { oid: 'a'.repeat(40), statusCheckRollup: null };
+  const client = createGithubClient({ mode: 'gh' }, {
+    env: {},
+    run: (binary, args, options) => {
+      assert.equal(binary, 'gh');
+      if (args[1] !== 'graphql') {
+        assert.equal(args[1], `repos/${REPO}/pulls/12`);
+        assert.equal(args[5], 'GET');
+        return ok({ state: 'open' });
+      }
+      const { query, variables } = JSON.parse(options.input);
+      assert.match(query, /^query\(/);
+      assert.match(query, /ref\(qualifiedName:\$ref\)/);
+      assert.deepEqual(variables, { owner: 'example-org', repo: 'example-repo', ref: 'refs/heads/main' });
+      return ok({ data: { repository: { ref: { target: tip } } } });
+    },
+  });
+  assert.equal(await client.getPullState(REPO, 12), 'open');
+  assert.deepEqual(await client.getBaseChecks(REPO, 'main'), tip);
+});
+
 test('installation auth signs a short-lived JWT and reuses its token without changing local login', async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'steward-app-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));

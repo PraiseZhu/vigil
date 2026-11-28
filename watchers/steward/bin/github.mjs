@@ -9,7 +9,7 @@ const TIMEOUT = 30_000;
 const PULL_QUERY = `query($owner:String!, $repo:String!, $number:Int!) {
   repository(owner:$owner, name:$repo) {
     pullRequest(number:$number) {
-      number state isDraft author { login __typename }
+      number state isDraft body author { login __typename }
       headRefOid headRefName isCrossRepository baseRefName baseRefOid mergeable mergeStateStatus reviewDecision
       autoMergeRequest { enabledAt } isInMergeQueue
       baseRef { refUpdateRule { requiredStatusCheckContexts requiresConversationResolution } }
@@ -27,10 +27,21 @@ const PULL_QUERY = `query($owner:String!, $repo:String!, $number:Int!) {
       reviewThreads(first:100) { totalCount pageInfo { hasNextPage } nodes {
         id isResolved isOutdated path line
         comments(first:100) { totalCount pageInfo { hasNextPage } nodes {
-          id databaseId body createdAt author { login __typename }
+          id databaseId body createdAt author { login __typename } originalCommit { oid }
         } }
       } }
     }
+  }
+}`;
+const BRANCH_CHECKS_QUERY = `query($owner:String!, $repo:String!, $ref:String!) {
+  repository(owner:$owner, name:$repo) {
+    ref(qualifiedName:$ref) { target { ... on Commit { oid statusCheckRollup {
+      contexts(first:100) { totalCount pageInfo { hasNextPage } nodes {
+        __typename
+        ... on CheckRun { databaseId name status conclusion startedAt checkSuite { app { databaseId } } }
+        ... on StatusContext { context state createdAt }
+      } }
+    } } } }
   }
 }`;
 
@@ -157,6 +168,17 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
         repo, verb: 'POST', body: { query: PULL_QUERY, variables: { owner, repo: name, number: positive(number) } },
       });
       return data.repository?.pullRequest;
+    },
+    async getPullState(repo, number) {
+      const data = await api('getPullState', `${repoPath(repo)}/pulls/${positive(number)}`, { repo });
+      return data?.state;
+    },
+    async getBaseChecks(repo, branch) {
+      const [, owner, name] = repoPath(repo).split('/');
+      const data = await api('getBaseChecks', 'graphql', { repo, verb: 'POST', body: {
+        query: BRANCH_CHECKS_QUERY, variables: { owner, repo: name, ref: `refs/heads/${branch}` },
+      } });
+      return data.repository?.ref?.target;
     },
     listBranchRules(repo, branch) {
       return pages('listBranchRules', repo, `${repoPath(repo)}/rules/branches/${encodeURIComponent(branch)}?per_page=100`);

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { actorKey } from '../discover.mjs';
 import { decideGuard, repairPushes } from '../guard-rules.mjs';
 import { readFollower } from '../followers.mjs';
 import { makeOrder, readOrders, readReceipt, writeOrder } from '../outbox.mjs';
@@ -9,15 +10,28 @@ export function guardFile(directory, pr) {
   return path.join(directory, 'guard', `${storageKey(prKey(pr))}.json`);
 }
 
-function observe(previous, fact, state, rounds, at) {
+function observe(previous, fact, state, rounds, at, ignoreChecks) {
   const observations = { ...previous?.observations };
   const push = rounds.findLast(({ type }) => type === 'push');
   if (push?.after_head === fact.head && push.before_classification === '要修') {
     const existing = observations[push.id];
+    const blockingThreads = (fact.reasons ?? []).filter(({ code }) => code === 'review_thread').map(({ id }) => id);
+    const confirmedThreads = (fact.threads ?? []).filter(({ id, comments }) => {
+      if (!blockingThreads.includes(id)) return false;
+      const reviewer = actorKey(comments[0]?.author);
+      return reviewer && reviewer !== actorKey(fact.author) && comments.slice(1).some((comment) =>
+        comment.originalCommit?.oid === fact.head && actorKey(comment.author) === reviewer);
+    }).map(({ id }) => id);
+    const reopenedThreads = blockingThreads.filter((id) =>
+      previous?.resolvedThreads?.includes(id) || existing?.reopenedThreads?.includes(id));
     const view = {
       enteredAt: existing?.enteredAt ?? (previous?.head === push.before_head ? previous.enteredAt : null),
       checks: (fact.requiredChecks ?? []).map(({ name, appId, result, infra }) => ({ name, appId, result, infra })),
-      threads: (fact.reasons ?? []).filter(({ code }) => code === 'review_thread').map(({ id }) => id),
+      threads: blockingThreads,
+      confirmedThreads,
+      reopenedThreads,
+      threadOnly: blockingThreads.length > 0 && fact.reasons.every(({ code, name }) =>
+        code === 'review_thread' || (code === 'required_check_failed' && ignoreChecks.some((pattern) => pattern.test(name)))),
       red: existing?.red === true,
     };
     view.red = repairPushes([push], { [push.id]: view })[0].red === true;
@@ -28,7 +42,8 @@ function observe(previous, fact, state, rounds, at) {
     const covered = state.coverage?.active && state.coverage.head === fact.head ? state.coverage.entered_at : null;
     enteredAt = previous?.head === fact.head && previous.enteredAt ? previous.enteredAt : covered ?? at;
   }
-  return { pr: fact.pr, head: fact.head, enteredAt, observations, issued: previous?.issued ?? [] };
+  return { pr: fact.pr, head: fact.head, enteredAt, observations, resolvedThreads: fact.resolvedThreads ?? [],
+    issued: previous?.issued ?? [] };
 }
 
 async function applyGuard(profile, fact, at) {
@@ -38,7 +53,8 @@ async function applyGuard(profile, fact, at) {
   const file = guardFile(directory, fact.pr);
   const previous = readJson(file);
   const rounds = readRounds(directory, fact.pr);
-  const record = observe(previous, fact, state, rounds, at);
+  const config = profile.policies?.[fact.repo?.toLowerCase()]?.guard ?? profile.guard;
+  const record = observe(previous, fact, state, rounds, at, config?.ignoreChecks ?? []);
   if (JSON.stringify(record) !== JSON.stringify(previous)) atomicJson(file, record);
   if (state.halted || fact.classification !== '要修') return;
   const orders = readOrders(directory).filter(({ pr }) => pr === fact.pr);
@@ -46,7 +62,7 @@ async function applyGuard(profile, fact, at) {
   const byId = new Map([...record.issued, ...orders].map((order) => [order.id, order]));
   const action = decideGuard({ rounds, pushes: repairPushes(rounds, record.observations),
     orders: [...byId.values()], receipts, state,
-    config: profile.policies?.[fact.repo?.toLowerCase()]?.guard ?? profile.guard });
+    config });
   if (!action) return;
 
   const follower = readFollower(directory, fact.pr);

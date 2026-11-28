@@ -40,7 +40,8 @@ export function pull(number = 1, { head = HEAD, checks = [], threads = [], ...fi
   };
 }
 
-export function fixtureClient({ listed = [row(1)], searched = [], get = (repo, number) => pull(number), rules = [] } = {}) {
+export function fixtureClient({ listed = [row(1)], searched = [], get = (repo, number) => pull(number), rules = [],
+  getBase = () => ({ oid: BASE, statusCheckRollup: null }), getState = () => 'closed' } = {}) {
   const calls = [];
   function record(name, operation) {
     return async (...args) => { calls.push(name); return operation(...args); };
@@ -50,6 +51,8 @@ export function fixtureClient({ listed = [row(1)], searched = [], get = (repo, n
     listOpenPulls: record('listOpenPulls', () => listed),
     searchOpenPulls: record('searchOpenPulls', (author) => author.startsWith('app/') ? [] : searched),
     getPull: record('getPull', get),
+    getPullState: record('getPullState', getState),
+    getBaseChecks: record('getBaseChecks', getBase),
     listBranchRules: record('listBranchRules', () => rules),
     listAlerts: record('listAlerts', () => []),
     listAlertInstances: record('listAlertInstances', () => []),

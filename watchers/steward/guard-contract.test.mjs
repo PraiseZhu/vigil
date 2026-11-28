@@ -7,8 +7,47 @@ import { loadProfile } from './bin/profile.mjs';
 import { readRounds } from './bin/round-log.mjs';
 import { readPr, withPrLock, writePr } from './bin/state.mjs';
 import { runSteward } from './bin/steward.mjs';
-import { at, fixture, head, PR } from './fixtures/guard/cases.mjs';
-import { check, fixtureClient, pull, thread } from './fixtures/pulls.mjs';
+import { at, fixture, head, PR, reviewProgress } from './fixtures/guard/cases.mjs';
+import { check, fixtureClient, pull, thread, REPO, USER, REVIEWER } from './fixtures/pulls.mjs';
+
+test('503 SC3 replay: six follow-up pushes, one remaining new thread, checkpoint only', async (t) => {
+  const { env, stateDir } = fixture(t);
+  const profile = loadProfile({ env });
+  profile.policies[REPO] = { guard: { ignoreChecks: [/^review-pr/] }, trustedReviewers: [REVIEWER.login] };
+  for (const { minute, ...fields } of reviewProgress()) {
+    const client = fixtureClient({ get: () => pull(1, fields) });
+    const result = await runSteward({ command: 'tick', profile, client, now: () => new Date(at(minute)), log: () => {} });
+    const guardOrders = readOrders(stateDir).filter(({ type }) => ['swap', 'stop_and_notify', 'checkpoint'].includes(type));
+    assert.deepEqual(guardOrders.map(({ type }) => type), minute >= 36 ? ['checkpoint'] : [], `minute ${minute}`);
+    if (minute === 72) assert.equal(result.prs[0].threads.length, 1);
+  }
+});
+
+test('503 SC2/SC4: only reviewer replies on the current head and observed reopens count', async (t) => {
+  for (const scenario of ['current reviewer', 'previous head', 'PR author', 'reopened']) {
+    const { env, stateDir } = fixture(t);
+    const profile = loadProfile({ env });
+    profile.policies[REPO] = { trustedReviewers: [REVIEWER.login] };
+    const tick = (index, minute, resolved = false) => {
+      const discussion = thread('fix this', { resolved });
+      if (index > 0 && scenario !== 'reopened') {
+        discussion.comments.nodes.push({ id: `reply-${index}`, body: 'still failing',
+          author: scenario === 'PR author' ? USER : REVIEWER,
+          originalCommit: { oid: head(scenario === 'previous head' ? index - 1 : index) } });
+        discussion.comments.totalCount += 1;
+      }
+      return runSteward({ command: 'tick', profile, now: () => new Date(at(minute)), log: () => {},
+        client: fixtureClient({ get: () => pull(1, { head: head(index), threads: [discussion] }) }) });
+    };
+    await tick(0, 0);
+    await tick(1, 1);
+    assert.equal(readOrders(stateDir).some(({ type }) => type === 'swap'), false);
+    await tick(2, 2, scenario === 'reopened');
+    if (scenario === 'reopened') await tick(2, 3);
+    assert.equal(readOrders(stateDir).some(({ type }) => type === 'swap'),
+      ['current reviewer', 'reopened'].includes(scenario), scenario);
+  }
+});
 
 function cli(command, env, ...args) {
   return spawnSync(process.execPath, [`watchers/steward/bin/${command}.mjs`, ...args], {

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { COVERAGE_DEFAULTS } from './coverage-rules.mjs';
 import path from 'node:path';
 
 export const REPO = /^[a-z\d][a-z\d-]*\/(?!\.{1,2}$)[a-z\d_.-]+$/i;
@@ -69,6 +70,15 @@ function parsePolicy(value, key) {
   const policy = object(value, key);
   parseChores(object(policy.chores ?? {}, `${key}.chores`), `${key}.chores`);
   const optionalChecks = object(policy.optionalChecks ?? {}, `${key}.optionalChecks`);
+  const guard = object(policy.guard === undefined ? {} : policy.guard, `${key}.guard`);
+  const coverage = object(policy.coverage === undefined ? {} : policy.coverage, `${key}.coverage`);
+  const timing = Object.fromEntries(['nudgeMinutes', 'notifyMinutes', 'waitNudgeMinutes'].map((field) => {
+    const minutes = Object.hasOwn(coverage, field) ? coverage[field] : COVERAGE_DEFAULTS[field];
+    if (!Number.isSafeInteger(minutes) || minutes < 1) {
+      throw new Error(`配置「${key}.coverage.${field}」必须是正整数`);
+    }
+    return [field, minutes];
+  }));
   const login = policy.chores?.followerLogin;
   if (login !== undefined && (typeof login !== 'string' || !/^[a-z\d][a-z\d-]*$/i.test(login))) {
     throw new Error(`无效的配置「${key}.chores.followerLogin」`);
@@ -87,6 +97,8 @@ function parsePolicy(value, key) {
   if (!SEVERITIES.includes(threshold)) throw new Error(`无效的配置「${key}.codeScanning.threshold」`);
   return {
     ...policy,
+    guard: { ...guard, ignoreChecks: patterns(guard.ignoreChecks === undefined ? [] : guard.ignoreChecks, `${key}.guard.ignoreChecks`) },
+    coverage: timing,
     trustedReviewers,
     severityPatterns: Object.fromEntries(Object.entries(severityPatterns).map(
       ([level, sources]) => [level, patterns(sources, `${key}.severityPatterns.${level}`)],

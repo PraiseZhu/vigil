@@ -185,6 +185,54 @@ export function unknown(pr, error) {
     reasons: [{ code: 'read_failed', detail: error.message }] };
 }
 
+function baseFailure(checks, failed) {
+  for (const check of failed) {
+    const candidates = checks.filter((item) => (item.name ?? item.context) === check.name
+      && (item.checkSuite?.app?.databaseId ?? null) === check.appId);
+    const newerFirst = (left, right) => {
+      const difference = Date.parse(right.startedAt ?? right.createdAt) - Date.parse(left.startedAt ?? left.createdAt);
+      return difference || ((right.databaseId ?? 0) - (left.databaseId ?? 0));
+    };
+    candidates.sort(newerFirst);
+    if (candidates.length > 1 && newerFirst(candidates[0], candidates[1]) === 0) continue;
+    const latest = candidates[0];
+    if (latest && (latest.__typename === 'CheckRun'
+      ? latest.status === 'COMPLETED' && FAILED.has(latest.conclusion) : FAILED.has(latest.state))) return true;
+  }
+  return false;
+}
+
+async function readWait(client, pr, pull, checks) {
+  const reasons = [];
+  try {
+    if (checks.some(({ required, result, missing }) => required && result === 'running' && !missing)) {
+      reasons.push('running_check');
+    }
+    const dependency = (pull.body ?? '').match(
+      /^\s*合并顺序[:：][ \t]*等[ \t]*(?:([a-z\d_.-]+\/[a-z\d_.-]+))?#([1-9]\d*)[ \t]*合入后[ \t。]*\r?$/im);
+    if (dependency) {
+      const repo = dependency[1] ?? pr.repo;
+      const number = Number(dependency[2]);
+      requireFact(Number.isSafeInteger(number), 'invalid dependency PR number');
+      if (repo.toLowerCase() !== pr.repo.toLowerCase() || number !== pr.number) {
+        const state = await client.getPullState(repo, number);
+        requireFact(['open', 'closed'].includes(state), 'dependency PR state unknown');
+        if (state === 'open') reasons.push('dependency');
+      }
+    }
+    const failed = checks.filter(({ required, result, infra }) => required && result === 'failed' && !infra);
+    if (failed.length && reasons.length === 0) {
+      const base = await client.getBaseChecks(pr.repo, pull.baseRefName);
+      requireFact(SHA.test(base?.oid) && Object.hasOwn(base, 'statusCheckRollup'), 'base check rollup unavailable');
+      const contexts = base.statusCheckRollup === null ? [] : complete(base.statusCheckRollup.contexts, 'base check rollup');
+      if (baseFailure(contexts, failed)) reasons.push('base_failure');
+    }
+    return { waitReasons: reasons };
+  } catch (error) {
+    return { waitReasons: [], waitError: error.message };
+  }
+}
+
 export async function readFacts(client, profile, pr, branchRules = new Map()) {
   const identity = { pr: pr.pr, repo: pr.repo, number: pr.number, source: pr.source };
   try {
@@ -209,8 +257,10 @@ export async function readFacts(client, profile, pr, branchRules = new Map()) {
     checks.push(...missingRequired(checks, classic, rules));
     const requiresConversationResolution = pull.baseRef.refUpdateRule?.requiresConversationResolution === true
       || rules.some((rule) => rule.type === 'pull_request' && rule.parameters?.required_review_thread_resolution === true);
+    const resolvedThreads = [];
     const threads = complete(pull.reviewThreads, 'review threads').filter((thread) => {
       requireFact(typeof thread.isResolved === 'boolean', 'review thread resolution unknown');
+      if (thread.isResolved) resolvedThreads.push(thread.id);
       return !thread.isResolved;
     }).map((thread) => normalizeThread(thread, policy));
     const alerts = policy.codeScanning?.enabled
@@ -222,13 +272,16 @@ export async function readFacts(client, profile, pr, branchRules = new Map()) {
     const awaitingHuman = ['REVIEW_REQUIRED', 'CHANGES_REQUESTED'].includes(pull.reviewDecision)
       || (['CLEAN', 'HAS_HOOKS'].includes(mergeState) && !pull.autoMergeRequest && !pull.isInMergeQueue && threads.length === 0);
     const optionalFailed = policy.optionalChecks?.block === true ? failedOptionalChecks(checks, policy) : [];
+    const classification = classify({ checks, threads, conflict, alerts, awaitingHuman, requiresConversationResolution, optionalFailed,
+      syncBase: policy.chores?.syncBase?.enabled === true,
+      mergeState: pull.mergeable === 'UNKNOWN' ? 'UNKNOWN' : mergeState });
+    const wait = ['要修', '等待中'].includes(classification.classification)
+      ? await readWait(client, pr, pull, checks) : {};
     return {
       ...identity, head, base: pull.baseRefOid, baseBranch: pull.baseRefName,
       headBranch: pull.headRefName ?? null, crossRepository: pull.isCrossRepository === true, mergeable: pull.mergeable,
-      checks, threads, conflict, alerts, mergeState, author: pull.author,
-      ...classify({ checks, threads, conflict, alerts, awaitingHuman, requiresConversationResolution, optionalFailed,
-        syncBase: policy.chores?.syncBase?.enabled === true,
-        mergeState: pull.mergeable === 'UNKNOWN' ? 'UNKNOWN' : mergeState }),
+      checks, threads, resolvedThreads, conflict, alerts, mergeState, author: pull.author,
+      ...classification, ...wait,
     };
   } catch (error) {
     return unknown(pr, error);
