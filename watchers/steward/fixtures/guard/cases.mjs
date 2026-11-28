@@ -15,12 +15,13 @@ export function push(index, before = [], after = []) {
 }
 
 export function reviewProgress() {
-  return Array.from({ length: 7 }, (_, index) => ({
+  const repairCount = 5;
+  return Array.from({ length: repairCount + 1 }, (_, index) => ({
     minute: index * 12,
     head: head(index),
     checks: [check('review-pr (integration)', 'FAILURE')],
     threads: Array.from({ length: index + 1 }, (_, previous) => ({
-      ...thread('P2: adjust this', { resolved: previous < index - 1 || (index === 6 && previous < index) }),
+      ...thread('P2: adjust this', { resolved: previous < index - 1 || (index === repairCount && previous < index) }),
       id: `review-${previous}`,
     })),
   }));

@@ -25,7 +25,6 @@ export function repairPushes(rounds, observations = {}) {
         threads: observation?.threads ?? [],
         confirmedThreads: observation?.confirmedThreads ?? [],
         reopenedThreads: observation?.reopenedThreads ?? [],
-        threadOnly: observation?.threadOnly === true,
       };
     });
 }
@@ -35,14 +34,6 @@ export function recurred(previous, current, ignoreChecks = []) {
     current.confirmedThreads.some((id) => previous.threads.includes(id))
     || current.failedChecks.some((key) => !ignoreChecks.some((pattern) => pattern.test(JSON.parse(key)[0]))
       && previous.failedChecks.includes(key)))));
-}
-
-function reviewAdvancing(previous, current, ignoreChecks) {
-  return Boolean(previous && current.threadOnly && current.red !== true
-    && !current.failedChecks.some((key) => !ignoreChecks.some((pattern) => pattern.test(JSON.parse(key)[0])))
-    && current.threads.length <= previous.threads.length
-    && previous.threads.some((id) => !current.threads.includes(id))
-    && !recurred(previous, current, ignoreChecks));
 }
 
 function settings(config = {}) {
@@ -65,7 +56,7 @@ export function decideGuard({ rounds, pushes, orders = [], receipts = {}, state,
   if (!latest || latest.head !== state.head) return null;
 
   const result = (type, reason) => ({ type, reason, pushId: latest.id, cycle: resume?.id ?? 'initial' });
-  if (cycle.length >= stopAfter && !reviewAdvancing(cycle.at(-2), latest, ignoreChecks)) {
+  if (cycle.length >= stopAfter) {
     return result('stop_and_notify', `已修复推送 ${cycle.length} 次，仍要修`);
   }
 

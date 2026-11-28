@@ -10,7 +10,7 @@ export function guardFile(directory, pr) {
   return path.join(directory, 'guard', `${storageKey(prKey(pr))}.json`);
 }
 
-function observe(previous, fact, state, rounds, at, ignoreChecks) {
+function observe(previous, fact, state, rounds, at) {
   const observations = { ...previous?.observations };
   const push = rounds.findLast(({ type }) => type === 'push');
   if (push?.after_head === fact.head && push.before_classification === '要修') {
@@ -30,8 +30,6 @@ function observe(previous, fact, state, rounds, at, ignoreChecks) {
       threads: blockingThreads,
       confirmedThreads,
       reopenedThreads,
-      threadOnly: blockingThreads.length > 0 && fact.reasons.every(({ code, name }) =>
-        code === 'review_thread' || (code === 'required_check_failed' && ignoreChecks.some((pattern) => pattern.test(name)))),
       red: existing?.red === true,
     };
     view.red = repairPushes([push], { [push.id]: view })[0].red === true;
@@ -54,7 +52,7 @@ async function applyGuard(profile, fact, at) {
   const previous = readJson(file);
   const rounds = readRounds(directory, fact.pr);
   const config = profile.policies?.[fact.repo?.toLowerCase()]?.guard ?? profile.guard;
-  const record = observe(previous, fact, state, rounds, at, config?.ignoreChecks ?? []);
+  const record = observe(previous, fact, state, rounds, at);
   if (JSON.stringify(record) !== JSON.stringify(previous)) atomicJson(file, record);
   if (state.halted || fact.classification !== '要修') return;
   const orders = readOrders(directory).filter(({ pr }) => pr === fact.pr);

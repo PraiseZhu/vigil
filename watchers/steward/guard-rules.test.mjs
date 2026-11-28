@@ -80,3 +80,12 @@ test('503 SC4: build regression and real recurrence after swap continue to stop'
     receipts: { 'swap-example': { result: 'created' } },
   }), 'stop_and_notify');
 });
+
+test('503 SC4: advancing review stops at the sixth repair push, not the fifth', () => {
+  const review = [required('review-pr (integration)', 'failed')];
+  const rounds = [1, 2, 3, 4, 5, 6].map((index) => push(index, review, review));
+  const observations = Object.fromEntries(rounds.map(({ id }) => [id, { threads: [id], threadOnly: true }]));
+  const options = { observations, orders: [{ type: 'checkpoint' }], config: { ignoreChecks: [/^review-pr/] } };
+  assert.equal(action(rounds.slice(0, 5), options), null);
+  assert.equal(action(rounds, options), 'stop_and_notify');
+});

@@ -10,7 +10,7 @@ import { runSteward } from './bin/steward.mjs';
 import { at, fixture, head, PR, reviewProgress } from './fixtures/guard/cases.mjs';
 import { check, fixtureClient, pull, thread, REPO, USER, REVIEWER } from './fixtures/pulls.mjs';
 
-test('503 SC3 replay: six follow-up pushes, one remaining new thread, checkpoint only', async (t) => {
+test('503 SC3 replay: five follow-up pushes, one remaining new thread, checkpoint only', async (t) => {
   const { env, stateDir } = fixture(t);
   const profile = loadProfile({ env });
   profile.policies[REPO] = { guard: { ignoreChecks: [/^review-pr/] }, trustedReviewers: [REVIEWER.login] };
@@ -19,7 +19,7 @@ test('503 SC3 replay: six follow-up pushes, one remaining new thread, checkpoint
     const result = await runSteward({ command: 'tick', profile, client, now: () => new Date(at(minute)), log: () => {} });
     const guardOrders = readOrders(stateDir).filter(({ type }) => ['swap', 'stop_and_notify', 'checkpoint'].includes(type));
     assert.deepEqual(guardOrders.map(({ type }) => type), minute >= 36 ? ['checkpoint'] : [], `minute ${minute}`);
-    if (minute === 72) assert.equal(result.prs[0].threads.length, 1);
+    if (minute === 60) assert.equal(result.prs[0].threads.length, 1);
   }
 });
 
