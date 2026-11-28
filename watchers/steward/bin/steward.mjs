@@ -20,6 +20,7 @@ function observe(directory, facts, observedAt) {
       id: `push:${pushSequence}:${previous.head}:${facts.head}`,
       type: 'push', at: observedAt,
       before_head: previous.head, after_head: facts.head,
+      before_observed_at: previous.observed_at ?? null,
       before_classification: previous.classification,
       before_required_checks: previous.required_checks, after_required_checks: facts.requiredChecks,
     });

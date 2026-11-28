@@ -66,6 +66,19 @@ async function factsFor(fields, options = {}) {
   return readFacts(fixtureClient({ get: () => pull(1, fields), ...options }), profile, CANDIDATE);
 }
 
+test('SC2: facts take the oldest valid timestamp across current-head checks and statuses', async () => {
+  const start = '2026-01-01T00:00:17Z';
+  const suite = '2026-01-01T00:00:15Z';
+  const status = '2026-01-01T00:00:13Z';
+  const run = check('unit', 'SUCCESS', { startedAt: start });
+  const withSuite = { ...run, checkSuite: { ...run.checkSuite, createdAt: suite } };
+  const external = { __typename: 'StatusContext', context: 'external', state: 'SUCCESS', isRequired: false, createdAt: status };
+  for (const [checks, first] of [[[withSuite, external], status], [[withSuite], suite], [[run], start], [[], null]]) {
+    const facts = await factsFor({ checks });
+    assert.equal(facts.firstCheckAt, first && new Date(first).toISOString());
+  }
+});
+
 test('SC2: skipped required checks are false green only with failed or cancelled checks on this head', async () => {
   for (const conclusion of ['FAILURE', 'CANCELLED']) {
     const facts = await factsFor({ checks: [check('gate', 'SKIPPED'), check('upstream', conclusion, { required: false })] });

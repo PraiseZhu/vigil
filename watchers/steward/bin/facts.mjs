@@ -19,6 +19,13 @@ function complete(connection, name) {
   return connection.nodes;
 }
 
+function firstCheckTime(contexts) {
+  const earliest = Math.min(...contexts.flatMap((context) => context.__typename === 'CheckRun'
+    ? [context.checkSuite?.createdAt, context.startedAt] : [context.createdAt])
+    .map((value) => Date.parse(value)).filter(Number.isFinite));
+  return Number.isFinite(earliest) ? new Date(earliest).toISOString() : null;
+}
+
 function normalizeCheck(check, policy) {
   const isRun = check.__typename === 'CheckRun';
   requireFact(isRun || check.__typename === 'StatusContext', 'unknown check type');
@@ -247,8 +254,8 @@ export async function readFacts(client, profile, pr, branchRules = new Map()) {
     const commit = pull.commits?.nodes?.[0]?.commit;
     requireFact(commit?.oid === head && Object.hasOwn(commit, 'statusCheckRollup'), 'check rollup does not belong to current head');
     const policy = profile.policies[pr.repo.toLowerCase()] ?? {};
-    const checks = (commit.statusCheckRollup === null ? [] : complete(commit.statusCheckRollup.contexts, 'check rollup'))
-      .map((check) => normalizeCheck(check, policy));
+    const contexts = commit.statusCheckRollup === null ? [] : complete(commit.statusCheckRollup.contexts, 'check rollup');
+    const checks = contexts.map((check) => normalizeCheck(check, policy));
     requireFact(pull.baseRef && Object.hasOwn(pull.baseRef, 'refUpdateRule'), 'base branch policy unavailable');
     const classic = pull.baseRef.refUpdateRule === null ? [] : pull.baseRef.refUpdateRule.requiredStatusCheckContexts;
     const branch = JSON.stringify([pr.repo.toLowerCase(), pull.baseRefName]);
@@ -280,7 +287,7 @@ export async function readFacts(client, profile, pr, branchRules = new Map()) {
     return {
       ...identity, head, base: pull.baseRefOid, baseBranch: pull.baseRefName,
       headBranch: pull.headRefName ?? null, crossRepository: pull.isCrossRepository === true, mergeable: pull.mergeable,
-      checks, threads, resolvedThreads, conflict, alerts, mergeState, author: pull.author,
+      checks, firstCheckAt: firstCheckTime(contexts), threads, resolvedThreads, conflict, alerts, mergeState, author: pull.author,
       ...classification, ...wait,
     };
   } catch (error) {

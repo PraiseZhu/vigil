@@ -18,10 +18,10 @@ const PULL_QUERY = `query($owner:String!, $repo:String!, $number:Int!) {
           __typename
           ... on CheckRun {
             databaseId name status conclusion startedAt detailsUrl title summary text isRequired(pullRequestNumber:$number)
-            checkSuite { app { databaseId slug } }
+            checkSuite { createdAt app { databaseId slug } }
             annotations(first:50) { totalCount pageInfo { hasNextPage } nodes { annotationLevel message } }
           }
-          ... on StatusContext { context state description targetUrl isRequired(pullRequestNumber:$number) }
+          ... on StatusContext { context state createdAt description targetUrl isRequired(pullRequestNumber:$number) }
         } }
       } } } }
       reviewThreads(first:100) { totalCount pageInfo { hasNextPage } nodes {

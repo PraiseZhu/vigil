@@ -24,7 +24,15 @@ test('503 SC3 replay: five follow-up pushes, one remaining new thread, checkpoin
   }
 });
 
-for (const scenario of ['after the push', 'before the push', 'at the push', 'by the PR author', 'reopened']) {
+for (const [scenario, replyMinute, hasChecks, expectSwap] of [
+  ['after check creation but before observation', 19, true, true],
+  ['before check creation', 14, true, false],
+  ['at check creation', 15, true, true],
+  ['after the previous observation without checks', 11, false, true],
+  ['before the previous observation without checks', 9, false, false],
+  ['by the PR author', 19, true, false],
+  ['reopened', null, false, true],
+]) {
   test(`503 SC2/SC4: old review thread with evidence ${scenario}`, async (t) => {
     const { env, stateDir } = fixture(t);
     const profile = loadProfile({ env });
@@ -38,31 +46,31 @@ for (const scenario of ['after the push', 'before the push', 'at the push', 'by 
       const discussion = thread('fix this', { resolved });
       discussion.comments.nodes.push(...replies.map((reply) => ({ ...reply, commit: { oid: head(index) } })));
       discussion.comments.totalCount += replies.length;
+      const run = check('unit', 'SUCCESS', { startedAt: at(index * 10 - 2) });
+      const checks = hasChecks && index >= 2 ? [{ ...run, checkSuite: {
+        ...run.checkSuite, createdAt: at(index * 10 - 5),
+      } }] : [];
       return runSteward({ command: 'tick', profile, now: () => new Date(at(minute)), log: () => {},
-        client: fixtureClient({ get: () => pull(1, { head: head(index), threads: [discussion] }) }) });
+        client: fixtureClient({ get: () => pull(1, { head: head(index), checks, threads: [discussion] }) }) });
     };
     await tick(0, 0);
+    await tick(1, 3);
     await tick(1, 10);
-    if (scenario === 'after the push') addReply(11);
-    if (scenario === 'before the push') addReply(19);
-    if (scenario === 'at the push') addReply(20);
+    if (replyMinute !== null) addReply(replyMinute, scenario === 'by the PR author' ? USER : REVIEWER);
     await tick(2, 20, scenario === 'reopened');
-    if (scenario === 'after the push') addReply(21);
-    if (scenario === 'by the PR author') addReply(21, USER);
-    await tick(2, 22);
+    if (scenario === 'reopened') await tick(2, 22);
     const swaps = () => readOrders(stateDir).filter(({ type }) => type === 'swap');
-    assert.equal(swaps().length, ['after the push', 'reopened'].includes(scenario) ? 1 : 0);
-    if (scenario !== 'after the push') return;
+    assert.equal(swaps().length, expectSwap ? 1 : 0);
+    if (scenario !== 'after check creation but before observation') return;
     await applyAck({ stateDir, orderId: swaps()[0].id, result: 'created',
       device: 'ExampleDevice', session: 'example-session', now: new Date(at(23)) });
+    addReply(29);
     await tick(3, 30);
-    addReply(31);
-    await tick(3, 32);
     const stops = () => readOrders(stateDir).filter(({ type }) => type === 'stop_and_notify');
     assert.equal(stops().length, 0);
     await tick(4, 40);
     assert.equal(stops().length, 0);
-    addReply(41);
+    addReply(39);
     await tick(4, 42);
     assert.equal(stops().length, 1);
   });
