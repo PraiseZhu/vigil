@@ -14,7 +14,7 @@ test('SC8: identical dedupe identity is stable and unsupported types cannot ente
   const second = makeOrder({ ...fields, reason: 'different' });
   assert.equal(first.id, second.id);
   assert.notEqual(first.id, makeOrder({ ...fields, dedupeKey: 'other' }).id);
-  assert.equal(ORDER_TYPES.length, 10);
+  assert.equal(ORDER_TYPES.length, 8);
   assert.throws(() => writeOrder(directory, { ...first, type: 'not_an_order' }), /unsupported order type/);
   assert.deepEqual(readOrders(directory), []);
   await writeOrder(directory, first);

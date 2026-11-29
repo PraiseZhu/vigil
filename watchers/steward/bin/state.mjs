@@ -56,14 +56,12 @@ function stateFile(directory, pr) {
 export function readPr(directory, pr) {
   const state = readJson(stateFile(directory, pr));
   if (state === null) return null;
-  if (state.pr !== prKey(pr) || typeof state.halted !== 'boolean') throw new Error('invalid PR state');
+  if (state.pr !== prKey(pr)) throw new Error('invalid PR state');
   return state;
 }
 
 export function writePr(directory, pr, state) {
-  const halted = state.halted ?? false;
-  if (typeof halted !== 'boolean') throw new Error('halted must be boolean');
-  atomicJson(stateFile(directory, pr), { ...state, pr: prKey(pr), halted });
+  atomicJson(stateFile(directory, pr), { ...state, pr: prKey(pr) });
 }
 
 export function withPrLock(directory, pr, callback) {

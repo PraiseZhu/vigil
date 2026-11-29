@@ -130,12 +130,14 @@ class StewardScriptTest(unittest.TestCase):
         self.assertEqual([item["type"] for item in frames], ["call"])
         self.assert_delivery(ids, False)
 
-    def test_halted_pr_dispatches_only_its_stop_order(self):
-        other, stop, old = self.seed(types=["nudge", "stop_and_notify", "ensure_follower"])
+    def test_retired_orders_do_not_dispatch_and_halted_does_not_block_active_orders(self):
+        retired = ["checkpoint", "swap", "stop_and_notify"]
+        standby, *legacy = self.seed(count=4, types=retired + ["nudge"])
         pr = "example-org/example-repo#1"
-        order_file = self.outbox / "orders" / f"{stop}.json"
-        stop_order = json.loads(order_file.read_text())
-        order_file.write_text(json.dumps({**stop_order, "pr": pr}), encoding="utf-8")
+        for order_id in [standby, *legacy]:
+            order_file = self.outbox / "orders" / f"{order_id}.json"
+            order = json.loads(order_file.read_text())
+            order_file.write_text(json.dumps({**order, "pr": pr}), encoding="utf-8")
         pr_dir = self.state / "prs"
         pr_dir.mkdir()
         pr_key = hashlib.sha256(pr.encode()).hexdigest()
@@ -146,11 +148,11 @@ class StewardScriptTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([item["type"] for item in frames], ["call", "complete"])
         message = frames[0]["params"]["message"]
-        self.assertIn(stop, message)
-        self.assertIn(other, message)
-        self.assertNotIn(old, message)
-        self.assert_delivery([stop, other], True)
-        self.assert_delivery([old], False)
+        self.assertIn(standby, message)
+        for order_id in legacy:
+            self.assertNotIn(order_id, message)
+        self.assert_delivery([standby], True)
+        self.assert_delivery(legacy, False)
 
     def test_sc4_tick_failure_uses_stderr_only_and_never_dispatches(self):
         ids = self.seed()

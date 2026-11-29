@@ -140,6 +140,20 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     return asPages(await api(method, endpoint, { repo, paginate: true }), method);
   }
 
+  async function searchPulls(method, qualifier) {
+    const query = encodeURIComponent(`is:pr is:open ${qualifier}`);
+    const pages = await api(method, `search/issues?q=${query}&per_page=100`, { paginate: true });
+    if (!Array.isArray(pages) || !pages.length || pages.some((page) => page?.incomplete_results !== false
+      || !Number.isSafeInteger(page.total_count) || page.total_count !== pages[0].total_count || !Array.isArray(page.items))) {
+      throw new Error(`${method}: incomplete search`);
+    }
+    const items = pages.flatMap((page) => page.items);
+    if (items.length !== pages[0].total_count || new Set(items.map((item) => item.id)).size !== items.length) {
+      throw new Error(`${method}: incomplete search`);
+    }
+    return items.map((item) => pullRow(item, new URL(item.repository_url).pathname.replace(/^\/repos\//, '')));
+  }
+
   return {
     calls,
     async viewer() {
@@ -149,18 +163,11 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
       const rows = await pages('listOpenPulls', repo, `${repoPath(repo)}/pulls?state=open&per_page=100`);
       return rows.map((row) => pullRow(row, repo));
     },
-    async searchOpenPulls(author) {
-      const query = encodeURIComponent(`is:pr is:open author:${author}`);
-      const pages = await api('searchOpenPulls', `search/issues?q=${query}&per_page=100`, { paginate: true });
-      if (!Array.isArray(pages) || !pages.length || pages.some((page) => page?.incomplete_results !== false
-        || !Number.isSafeInteger(page.total_count) || page.total_count !== pages[0].total_count || !Array.isArray(page.items))) {
-        throw new Error('searchOpenPulls: incomplete search');
-      }
-      const items = pages.flatMap((page) => page.items);
-      if (items.length !== pages[0].total_count || new Set(items.map((item) => item.id)).size !== items.length) {
-        throw new Error('searchOpenPulls: incomplete search');
-      }
-      return items.map((item) => pullRow(item, new URL(item.repository_url).pathname.replace(/^\/repos\//, '')));
+    searchOpenPulls(author) {
+      return searchPulls('searchOpenPulls', `author:${author}`);
+    },
+    searchOpenPullsByOwner(owner) {
+      return searchPulls('searchOpenPullsByOwner', `user:${owner}`);
     },
     async getPull(repo, number) {
       const [, owner, name] = repoPath(repo).split('/');

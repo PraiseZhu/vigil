@@ -222,14 +222,9 @@ test('503 SC9: profile validates three positive minute settings and stage uses t
       assert.throws(() => loadProfile({ file }), new RegExp(`coverage\\.${field}`));
     }
   }
-  config.policies[REPO].guard = { ignoreChecks: ['['] };
   config.policies[REPO].coverage = { nudgeMinutes: 3, notifyMinutes: 6, waitNudgeMinutes: 9 };
   fs.writeFileSync(file, JSON.stringify(config));
-  assert.throws(() => loadProfile({ file }), /guard\.ignoreChecks/);
-  config.policies[REPO].guard.ignoreChecks = ['^review-pr'];
-  fs.writeFileSync(file, JSON.stringify(config));
   Object.assign(profile, loadProfile({ file }));
-  assert.equal(profile.policies[REPO].guard.ignoreChecks[0].test('review-pr (integration)'), true);
   writeFollower(stateDir, PR, { ...original, status: 'online' });
   await tick(0, fact(7, { waitReasons: ['dependency'] }));
   await tick(8, fact(7, { waitReasons: ['dependency'] }));
@@ -262,8 +257,8 @@ for (const type of ['check_follower', 'nudge']) {
 }
 
 for (const terminal of ['MERGED', 'CLOSED']) {
-  test(`SC7: runSteward confirms ${terminal} before removing ownership and pending orders`, async (t) => {
-    const { stateDir, profile, orders, addOrder } = setup(t);
+  test(`507 SC5: runSteward confirms ${terminal} before cleaning orders and follower registration`, async (t) => {
+    const { stateDir, profile, orders, addOrder, ack } = setup(t);
     const unassigned = `${REPO}#8`;
     writePr(stateDir, unassigned, recorded);
     writePr(stateDir, PR, recorded);
@@ -285,6 +280,7 @@ for (const terminal of ['MERGED', 'CLOSED']) {
     };
     const tick = () => runSteward({ command: 'tick', profile, client, now: () => at(0), log: () => {} });
     assert.equal((await tick()).discoveryErrors.length, 1);
+    assert.deepEqual(calls, []);
     assert.equal(lookupOwner({ stateDir, pr: PR }).managed, true);
     listFailed = false;
     await tick();
@@ -293,7 +289,19 @@ for (const terminal of ['MERGED', 'CLOSED']) {
     status = terminal;
     await tick();
     assert.ok(calls.some(([repo, number]) => repo === REPO && number === 8));
-    assert.deepEqual(orders(), []);
+    if (terminal === 'MERGED') {
+      const [archive] = orders('archive_follower');
+      assert.deepEqual(orders(), [archive]);
+      assert.deepEqual(archive.payload.target, { device: original.device, session: original.session, kind: original.kind });
+      assert.ok(readFollower(stateDir, PR));
+      await tick();
+      assert.deepEqual(orders(), [archive]);
+      await ack(archive, 'archived', 1);
+      await tick();
+      assert.deepEqual(orders(), [archive]);
+    } else {
+      assert.deepEqual(orders(), []);
+    }
     assert.deepEqual(lookupOwner({ stateDir, pr: PR }),
       { managed: false, state: '不管', follower: null, pending_orders: 0 });
     assert.equal(lookupOwner({ stateDir, pr: unassigned }).managed, false);

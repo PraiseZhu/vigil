@@ -17,30 +17,34 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadProfile } from './profile.mjs';
 import { main } from './steward.mjs';
-import { markDelivered, readOrder, readOrders, readReceipt } from './outbox.mjs';
-import { atomicJson, readPr } from './state.mjs';
+import { archiveDelivery, isRetiredOrder, markDelivered, readOrder, readOrders, readReceipt } from './outbox.mjs';
+import { atomicJson } from './state.mjs';
 
 if (process.argv[1] === 'tick') {
   let scan;
   const status = await main(['tick'], { output: (text) => { scan = JSON.parse(text); } });
   if (status !== 0) process.exit(status);
-  const { stateDir } = loadProfile();
+  const { stateDir } = loadProfile({ log: () => {} });
+  const now = new Date();
   const orders = readOrders(stateDir)
-    .filter((order) => !order.delivered && !readReceipt(stateDir, order.id))
-    .filter((order) => order.type === 'stop_and_notify' || !readPr(stateDir, order.pr)?.halted);
+    .filter((order) => !readReceipt(stateDir, order.id))
+    .filter((order) => order.type === 'archive_follower'
+      ? !scan.discoveryErrors.length && archiveDelivery(order, now) === 'due'
+      : !order.delivered);
   atomicJson(path.join(stateDir, 'last-scan.json'), {
     scanned_at: new Date().toISOString(), ...scan,
   });
   console.log(JSON.stringify({ orders, scanned: scan.prs.length,
     unknown: scan.unknown, discoveryErrors: scan.discoveryErrors.length }));
 } else if (process.argv[1] === 'delivered') {
-  const { stateDir } = loadProfile();
+  const { stateDir } = loadProfile({ log: () => {} });
   const { ids, deliveredAt, key } = JSON.parse(fs.readFileSync(0, 'utf8'));
   for (const id of ids) {
     const order = readOrder(stateDir, id);
+    if (!order || isRetiredOrder(order)) continue;
     atomicJson(path.join(stateDir, 'outbox', 'deliveries', id + '.json'),
       { id, delivered_at: deliveredAt, batch_key: key });
-    if (order && !order.delivered && !readReceipt(stateDir, id)) {
+    if ((!order.delivered || order.type === 'archive_follower') && !readReceipt(stateDir, id)) {
       await markDelivered(stateDir, id);
     }
   }
@@ -56,9 +60,7 @@ ACTIONS = {
     "pause_original": "只暂停原设备上该 PR 的跟进任务，并告知原会话。",
     "nudge": "请已登记的跟进方跑一轮。",
     "forward_blocker": "把已核实的阻塞事实转给跟进方。",
-    "checkpoint": "要求跟进方先做根因检查点。",
-    "swap": "索取交接摘要，确认旧跟进停止后新建专属会话。",
-    "stop_and_notify": "让跟进方停手，飞书通知用户。",
+    "archive_follower": "复核已合并与会话的归档条件，只归档载荷指定的跟进会话。",
     "notify_human": "发一条飞书通知，请用户决定下一步。",
 }
 
@@ -108,7 +110,11 @@ def main():
     orders = sorted(tick["orders"], key=lambda order: order["id"])
     if orders:
         ids = [order["id"] for order in orders]
-        key = hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+        attempts = [
+            [order["id"], order["attempts"]] if order["type"] == "archive_follower" else order["id"]
+            for order in orders
+        ]
+        key = hashlib.sha256(json.dumps(attempts, separators=(",", ":")).encode()).hexdigest()
         result = client.call("sessions.dispatch", {
             "target_session_id": target,
             "idempotency_key": key,

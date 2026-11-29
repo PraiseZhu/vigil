@@ -241,13 +241,13 @@ test('SC6: example loads; missing authors exits nonzero before calling GitHub', 
   assert.equal(result.stdout, '');
 });
 
-test('SC7: dry-run CLI contract runs five stages without GitHub writes or local writes', async (t) => {
+test('SC7: dry-run CLI contract runs without GitHub writes or local writes', async (t) => {
   const { env, stateDir } = localConfig(t);
   const client = fixtureClient({ get: () => pull(1, { threads: [thread('P3 optional', { author: REVIEWER })] }) });
   const logs = [];
   const output = [];
   assert.equal(await main(['tick', '--dry-run'], { env, client, log: (line) => logs.push(line), output: (line) => output.push(line) }), 0);
-  assert.deepEqual(logs, ['发现', '事实', '杂活：未启用', '覆盖：预览', '守门：未启用']);
+  assert.deepEqual(logs, ['发现', '事实', '杂活：未启用', '覆盖：预览']);
   assert.equal(JSON.parse(output[0]).prs[0].classification, '没事');
   assert.deepEqual(client.calls, ['listOpenPulls', 'searchOpenPulls', 'searchOpenPulls', 'getPull', 'listBranchRules']);
   assert.equal(fs.existsSync(stateDir), false);
@@ -262,5 +262,5 @@ test('PR locks reject a concurrent writer and release after errors', async (t) =
   });
   await assert.rejects(held, /injected failure/);
   await withPrLock(directory, PR, () => writePr(directory, PR, { classification: '没事' }));
-  assert.equal(readPr(directory, PR).halted, false);
+  assert.equal(readPr(directory, PR).classification, '没事');
 });

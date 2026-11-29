@@ -7,7 +7,6 @@ import { loadProfile } from './profile.mjs';
 import { appendRound } from './round-log.mjs';
 import { chores } from './stages/chores.mjs';
 import { coverage } from './stages/coverage.mjs';
-import { guard } from './stages/guard.mjs';
 import { readPr, withPrLock, writePr } from './state.mjs';
 
 function observe(directory, facts, observedAt) {
@@ -53,16 +52,17 @@ export async function runSteward({ command, dryRun = false, profile, client, log
       facts.push(unknown(pr, error));
     }
   }
+  let plannedOrders;
   if (command === 'tick') {
-    const context = { profile, client, facts, dryRun, log, now };
+    const context = { profile, client, facts, dryRun, log, now, discoveryErrors: discovery.errors };
     await chores(context);
-    await coverage(context);
-    await guard(context);
+    plannedOrders = await coverage(context);
   }
   return {
     prs: facts,
     unknown: facts.filter((fact) => fact.classification === '未知').length,
     discoveryErrors: discovery.errors,
+    ...(dryRun ? { plannedOrders } : {}),
   };
 }
 
@@ -73,7 +73,7 @@ export async function main(args, { env = process.env, client, output = console.l
       || (flag !== undefined && (command !== 'tick' || flag !== '--dry-run'))) {
       throw new Error('用法：steward.mjs scan | tick [--dry-run]');
     }
-    const profile = loadProfile({ env });
+    const profile = loadProfile({ env, log });
     const result = await runSteward({ command, dryRun: flag === '--dry-run', profile, client: client ?? createGithubClient(profile.github, { env }), log });
     output(JSON.stringify(result));
     return 0;
