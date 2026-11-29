@@ -16,7 +16,7 @@ STEWARD_PROFILE=path/to/local-profile.json node watchers/steward/bin/steward.mjs
 |---|---|
 | `authors` | 必填，非空列表。用户用 GitHub 登录名，App 用 `app/<slug>`，不区分大小写。 |
 | `repos` | 显式仓清单；启用作者搜索或配置 `owners` 时可为空。 |
-| `owners` | 可选的非空 GitHub 登录名数组。每轮按仓库所属账号搜索开放 PR，新仓不必逐个填入 `repos`。搜索未读全或请求失败会记录为 `owner:<登录名>`；该轮不清理跟进登记。 |
+| `owners` | 可选的非空 GitHub 登录名数组。每轮按仓库所属账号搜索开放 PR，新仓不必逐个填入 `repos`。搜索未读全或请求失败会记录为 `owner:<登录名>`。已知但未发现的 PR 仍逐个核实：确认合并或关闭才收尾，仍开放或查不到则保留登记。 |
 | `botScopes` | 可选，如 `["ExampleUser/*", "example-org/example-repo"]`。只接管命中仓中的机器人 PR，不区分大小写，不扩大真人作者范围；`authors` 中明确列出的作者仍适用于所有发现的仓。只把自己负责的仓加入此列表。 |
 | `excludeRepos`、`discoverByAuthor` | 排除清单默认空；作者搜索默认关。重复发现按仓名和 PR 号去重，优先标 `explicit`，否则标 `search`。草稿和不在范围内的候选标「不管」，不再读取其详细事实；关闭的 PR 不列出。 |
 | `stateDir` | 必填，本机状态目录。相对路径以配置文件所在目录为准。不要在多个设备间共用或同步。 |
@@ -36,7 +36,7 @@ STEWARD_PROFILE=path/to/local-profile.json node watchers/steward/bin/steward.mjs
 
 在线跟进方有三种可核实的等待理由：PR 正文写了「合并顺序：等 #12 合入后」（跨仓可写 `example-org/example-repo#12`）且依赖 PR 尚未关闭；当前提交上已有必需检查排队或运行；失败的必需检查在基础分支最新提交上也失败。等待期间不发在线停滞通知，满等待提醒时间只提醒一次；最后一个理由消失后重新计算普通提醒和通知。等待期间仍会探查状态未确认的跟进方：满 5 分钟发探活，重试、无回执超时、离线满 15 分钟接管或会话消失后重新寻找跟进方都不受等待抑制。读取等待事实失败时记录原因，按没有等待理由处理。尚未出现的检查不算已排队。
 
-修复由跟进会话按 GitHub 插件的 `pr` 流程处理。默认第 11 次修复推送后仍要修才停手并通知，不发中途检查点、不换人。同一段只通知一次；只有明确运行 `node watchers/steward/bin/steward-resume.mjs --pr 'owner/repo#号'` 才恢复修复并重新计数。
+修复由跟进会话按 GitHub 插件的 `pr` 流程处理。默认第 11 次修复推送后仍要修才停手并通知，不发中途检查点、不换人。同一段只通知一次；只有明确运行 `node watchers/steward/bin/steward-resume.mjs --pr 'owner/repo#号'` 才恢复修复并重新计数。修复推送的耗时、检查结果和讨论观察继续用于度量，不参与停手判断。
 
 回复时间下界按顺序取第一个有效值：上一拍看到旧 head 的时间（与本轮相差不超过 30 分钟）、新 head 最早的 GitHub 检查时间（检查套件创建、检查开始或状态创建）、本轮观察到推送的时间。走后两条时每拍记录使用哪一条及原因。用上一拍时间可能把实际推送前、最多一拍间隔内的回复算进来。
 

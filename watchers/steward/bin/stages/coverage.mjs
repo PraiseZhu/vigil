@@ -60,9 +60,9 @@ function parsePr(pr) {
   return match ? { repo: match[1], number: Number(match[2]) } : null;
 }
 
-async function cleanupClosedMissing({ profile, client, facts, dryRun, now, log, discoveryErrors }) {
+async function cleanupClosedMissing({ profile, client, facts, dryRun, now, log }) {
   const planned = [];
-  if (!client?.getPull || discoveryErrors?.length) return planned;
+  if (!client?.getPull) return planned;
   const directory = profile.stateDir;
   const seen = new Set((facts ?? []).filter((fact) => !closed(fact)).map((fact) => fact?.pr).filter(Boolean));
   for (const pr of knownPrs(directory).filter((item) => !seen.has(item))) {

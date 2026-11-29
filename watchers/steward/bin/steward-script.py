@@ -29,7 +29,7 @@ if (process.argv[1] === 'tick') {
   const orders = readOrders(stateDir)
     .filter((order) => !readReceipt(stateDir, order.id))
     .filter((order) => order.type === 'archive_follower'
-      ? !scan.discoveryErrors.length && archiveDelivery(order, now) === 'due'
+      ? archiveDelivery(order, now) === 'due'
       : !order.delivered && (order.type === 'stop_and_notify' || !readPr(stateDir, order.pr)?.halted));
   atomicJson(path.join(stateDir, 'last-scan.json'), {
     scanned_at: new Date().toISOString(), ...scan,

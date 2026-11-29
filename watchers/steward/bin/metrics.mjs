@@ -9,7 +9,7 @@ function checkKey(check) {
 const failed = (check) => check.required !== false && check.result === 'failed' && check.infra !== true;
 const passed = (check) => check.required !== false && check.result === 'passed';
 
-function repairPushes(rounds, observations = {}) {
+export function repairPushes(rounds, observations = {}) {
   return rounds.filter(({ type, before_classification }) => type === 'push' && before_classification === '要修')
     .map((push) => {
       const observation = observations[push.id];

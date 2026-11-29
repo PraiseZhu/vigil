@@ -154,6 +154,35 @@ class StewardScriptTest(unittest.TestCase):
         self.assert_delivery([stop], True)
         self.assert_delivery([standby, *legacy], False)
 
+    def test_confirmed_merge_is_dispatched_despite_a_discovery_error(self):
+        config = Path(self.env["STEWARD_PROFILE"])
+        profile = json.loads(config.read_text())
+        profile["repos"].append("unavailable-org/example-repo")
+        config.write_text(json.dumps(profile), encoding="utf-8")
+        self.env["STEWARD_FIXTURE_PULL_MERGED"] = "1"
+        pr = "example-org/example-repo#7"
+        directory = self.state / "followers"
+        directory.mkdir(parents=True)
+        key = hashlib.sha256(pr.encode()).hexdigest()
+        (directory / f"{key}.json").write_text(json.dumps({
+            "pr": pr, "device": "ExampleDevice", "session": "example-session",
+            "kind": "dedicated", "takeover": False,
+        }), encoding="utf-8")
+
+        result, frames = self.run_host()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([item["type"] for item in frames], ["call", "complete"])
+        scan = json.loads((self.state / "last-scan.json").read_text())
+        self.assertEqual(scan["discoveryErrors"], [
+            {"scope": "unavailable-org/example-repo", "reason": "listOpenPulls: GitHub request failed (HTTP 403)"},
+        ])
+        order_file, = (self.outbox / "orders").glob("*.json")
+        order = json.loads(order_file.read_text())
+        self.assertEqual((order["pr"], order["type"]), (pr, "archive_follower"))
+        self.assertIn(f"指令 {order['id']} / archive_follower", frames[0]["params"]["message"])
+        self.assert_delivery([order["id"]], True)
+        self.assertTrue((directory / f"{key}.json").exists())
+
     def test_archive_redelivery_uses_same_order_and_stops_after_timeout(self):
         order_id, = self.seed(count=1, types=["archive_follower"])
         order_file = self.outbox / "orders" / f"{order_id}.json"

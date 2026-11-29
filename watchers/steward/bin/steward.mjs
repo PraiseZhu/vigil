@@ -55,7 +55,7 @@ export async function runSteward({ command, dryRun = false, profile, client, log
   }
   let plannedOrders;
   if (command === 'tick') {
-    const context = { profile, client, facts, dryRun, log, now, discoveryErrors: discovery.errors };
+    const context = { profile, client, facts, dryRun, log, now };
     await chores(context);
     plannedOrders = await coverage(context);
     await guard(context);
