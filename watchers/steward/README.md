@@ -15,7 +15,9 @@ STEWARD_PROFILE=path/to/local-profile.json node watchers/steward/bin/steward.mjs
 | 键 | 含义 |
 |---|---|
 | `authors` | 必填，非空列表。用户用 GitHub 登录名，App 用 `app/<slug>`，不区分大小写。 |
-| `repos` | 显式仓清单，只有打开作者搜索才可为空。 |
+| `repos` | 显式仓清单；启用作者搜索或配置 `owners` 时可为空。 |
+| `owners` | 可选的非空 GitHub 登录名数组。每轮按仓库所属账号搜索开放 PR，新仓不必逐个填入 `repos`。搜索未读全或请求失败会记录为 `owner:<登录名>`；该轮不清理跟进登记。 |
+| `botScopes` | 可选，如 `["ExampleUser/*", "example-org/example-repo"]`。只接管命中仓中的机器人 PR，不区分大小写，不扩大真人作者范围；`authors` 中明确列出的作者仍适用于所有发现的仓。只把自己负责的仓加入此列表。 |
 | `excludeRepos`、`discoverByAuthor` | 排除清单默认空；作者搜索默认关。重复发现按仓名和 PR 号去重，优先标 `explicit`，否则标 `search`。草稿和不在范围内的候选标「不管」，不再读取其详细事实；关闭的 PR 不列出。 |
 | `stateDir` | 必填，本机状态目录。相对路径以配置文件所在目录为准。不要在多个设备间共用或同步。 |
 | `github` | 默认 `{"mode":"gh"}`，用本机 GitHub CLI 身份。旧的 `mode: "app"` 仍用单一安装做所有读取和 App 杂活。多账号用 `mode: "by-owner"`，在 `installations` 中按仓库所属账号或组织配置安装（不区分大小写）。每组安装必填 `appId`、`installationId` 和 `privateKeyFile`；密钥路径可相对配置文件，短期 installation token 不落盘。 |
@@ -29,12 +31,12 @@ STEWARD_PROFILE=path/to/local-profile.json node watchers/steward/bin/steward.mjs
 | `policies.*.codeScanning` | `enabled` 默认关；`threshold` 默认 `high`，可选 `low/medium/high/critical`。非安全告警的 `note/warning/error` 折算为前三档。只采纳当前 PR 开放实例，若扫描的是合并提交，验证其头部父提交。 |
 | `policies.*.chores.followerLogin` | 可选，与杂活策略共用的 GitHub 登录名。该账号在 PR 讨论串里的新回复会重置停滞和在线催办计时；不配置就不按回复计时。 |
 | `presence.commands` | 可选，按原设备标识设置本机可信探测命令。退出 0 表示设备可能已恢复，覆盖阶段才发 `pause_original`；未配置、超时或非零退出均视为不可达。示例里的 `false` 不会触发暂停，请在仓外本机配置中替换成部署用探测命令。 |
-| `policies.<repo>.guard.ignoreChecks` | 只在判断同名失败检查是否复发时忽略命中的检查；填正则数组，默认 `[]`。如审查结论每轮都可能报新意见，可填 `["^review-pr"]`。不改变检查是否必需、是否通过或推送是否把绿灯改红。 |
+| `guard`、`policies.<repo>.guard` | 已废弃，存在时只记一行日志，不再生效。部署时可删除；不必改写原状态。 |
 | `policies.<repo>.coverage` | `nudgeMinutes`、`notifyMinutes`、`waitNudgeMinutes` 都须为正整数，默认分别为 30、60、180 分钟。不改变离线满 15 分钟的接管门槛。 |
 
 在线跟进方有三种可核实的等待理由：PR 正文写了「合并顺序：等 #12 合入后」（跨仓可写 `example-org/example-repo#12`）且依赖 PR 尚未关闭；当前提交上已有必需检查排队或运行；失败的必需检查在基础分支最新提交上也失败。等待期间不发在线停滞通知，满等待提醒时间只提醒一次；最后一个理由消失后重新计算普通提醒和通知。等待期间仍会探查状态未确认的跟进方：满 5 分钟发探活，重试、无回执超时、离线满 15 分钟接管或会话消失后重新寻找跟进方都不受等待抑制。读取等待事实失败时记录原因，按没有等待理由处理。尚未出现的检查不算已排队。
 
-守门在第 3 次修复推送仍发一次检查点。旧讨论仍开着并不等于复发：原审查者在时间下界当秒或之后回复，或巡检看到讨论关闭后重开，才算复发。回复指向的提交不用于判断。默认第 6 次修复推送后仍要修就叫停，即使审查每轮都报新问题、旧讨论仍在陆续关闭。
+修复由跟进会话按 GitHub 插件的 `pr` 流程处理；推送轮次只用于度量，不触发检查点、换人或停手。
 
 回复时间下界按顺序取第一个有效值：上一拍看到旧 head 的时间（与本轮相差不超过 30 分钟）、新 head 最早的 GitHub 检查时间（检查套件创建、检查开始或状态创建）、本轮观察到推送的时间。走后两条时每拍记录使用哪一条及原因。用上一拍时间可能把实际推送前、最多一拍间隔内的回复算进来。
 
@@ -46,9 +48,11 @@ STEWARD_PROFILE=path/to/local-profile.json node watchers/steward/bin/steward.mjs
 
 以小写 `owner/repo#号` 为 PR 主键，用其 SHA-256 作为文件名。 `state.mjs` 的 `readPr`、`writePr`、`withPrLock` 使用同一键；读取再更新须在同一把 PR 锁内，跨进程争锁失败显式报告。进程被强杀后如有残留锁，只能在确认对应进程已经退出后清除；不要删正在持有的锁。
 
-- `prs/<key>.json`：`pr`、`head`、`classification`、`required_checks`、`observed_at`、`push_sequence`、`halted`。新状态的 `halted` 为 false，后续巡检保留原值。读失败和排除结果不改已确认状态。
+- `prs/<key>.json`：`pr`、`head`、`classification`、`required_checks`、`observed_at`、`push_sequence`。旧的 `halted` 不影响巡检。读失败和排除结果不改已确认状态。
 - `rounds/<key>.jsonl`：每行一个事件，`round-log.mjs` 提供 `readRounds(directory, pr)`、`appendRound(directory, pr, event)`。追加须持 PR 锁。 `push` 有 `id`、`type`、`pr`、`at`、`before_head`、`after_head`、`before_classification`、`before_observed_at`、`before_required_checks`、`after_required_checks`；旧记录可缺 `before_observed_at`。首读/同头不追加。先追加后替换状态，重做同次转换不会重复记。
 - `outbox/orders/<id>.json`：`{id, type, pr, head, reason, created_at, attempts, delivered, payload}`。用 `makeOrder` 生成：同一 PR、头、类型、`dedupeKey` 得到同一 ID。 `writeOrder` 不覆盖已有指令，`readOrder`、`readOrders` 读回。 `markDelivered` 标记一次投递并增加次数。
 - `outbox/receipts/<id>.json`：`writeReceipt`、`readReceipt` 使用独立回执文件，保留指令结构不变。回执类型必须匹配指令类型。
 
-当前覆盖阶段使用 `ensure_follower`、`check_follower`、`takeover`、`pause_original`、`nudge`、`forward_blocker` 和 `notify_human`。指令箱也预留守门指令 `checkpoint`、`swap`、`stop_and_notify`。
+覆盖阶段使用 `ensure_follower`、`check_follower`、`takeover`、`pause_original`、`nudge`、`forward_blocker`、`notify_human` 和 `archive_follower`。旧的 `checkpoint`、`swap`、`stop_and_notify` 只供历史度量读取，不再投递或接受回执。
+
+确认 PR 已合并后，巡检为有完整登记的跟进方写一条归档指令；伙伴核实会话空闲、未置顶、没有其他开放 PR、本 PR 的定时跟进已停等条件后才归档。终态回执清除该跟进登记，超时只记日志。关闭但未合并只清登记，不归档。`tick --dry-run` 在 `plannedOrders` 列出本次会新增的归档指令，不写状态。

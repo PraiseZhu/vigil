@@ -249,7 +249,7 @@ test('SC7: dry-run CLI contract runs without GitHub writes or local writes', asy
   assert.equal(await main(['tick', '--dry-run'], { env, client, log: (line) => logs.push(line), output: (line) => output.push(line) }), 0);
   assert.deepEqual(logs, ['发现', '事实', '杂活：未启用', '覆盖：预览']);
   assert.equal(JSON.parse(output[0]).prs[0].classification, '没事');
-  assert.deepEqual(client.calls, ['listOpenPulls', 'searchOpenPulls', 'searchOpenPulls', 'getPull', 'listBranchRules']);
+  assert.deepEqual(client.calls, ['listOpenPulls', 'searchOpenPullsByOwner', 'searchOpenPulls', 'searchOpenPulls', 'getPull', 'listBranchRules']);
   assert.equal(fs.existsSync(stateDir), false);
 });
 
@@ -263,4 +263,25 @@ test('PR locks reject a concurrent writer and release after errors', async (t) =
   await assert.rejects(held, /injected failure/);
   await withPrLock(directory, PR, () => writePr(directory, PR, { classification: '没事' }));
   assert.equal(readPr(directory, PR).classification, '没事');
+});
+
+test('507 SC2/SC3/SC4/SC7: new and legacy profile fields are handled independently', (t) => {
+  assert.deepEqual(profile.owners, ['exampleuser']);
+  assert.deepEqual(profile.botScopes, ['exampleuser/*', REPO]);
+  for (const [field, values] of [
+    ['owners', [[], [''], [123], ['app/example'], null]],
+    ['botScopes', [['*'], ['ExampleUser'], ['ExampleUser/ex*'], ['ExampleUser/a/b'], [123], null]],
+  ]) {
+    for (const value of values) {
+      const { env } = localConfig(t, { [field]: value });
+      assert.throws(() => loadProfile({ env }), new RegExp(field));
+    }
+  }
+  const { env } = localConfig(t, { repos: [], discoverByAuthor: false,
+    owners: ['ExampleUser', 'EXAMPLEUSER'], guard: { stopAfter: 0 },
+    policies: { [REPO]: { guard: { ignoreChecks: ['['] } } } });
+  const logs = [];
+  const loaded = loadProfile({ env, log: (line) => logs.push(line) });
+  assert.deepEqual(loaded.owners, ['exampleuser']);
+  assert.deepEqual(logs, ['配置「guard」（含 policies.<repo>.guard）已废弃、不再生效']);
 });

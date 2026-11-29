@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import { calculateMetrics } from './bin/metrics.mjs';
+import { atomicJson, storageKey } from './bin/state.mjs';
 import { at, fixture, push, required } from './fixtures/guard/cases.mjs';
 
 const since = '2026-01-01';
@@ -74,4 +77,33 @@ test('counts typed events and successful receipts; exposure excludes missing end
     orders: { takeover: 1, swap: 1, stop_and_notify: 1, pause_original: 3 }, takeovers: 1, swaps: 0, stops: 1 });
   assert.deepEqual(metrics.M6, { samples: 2, p50: 3, max: 5, unknown: 1 });
   assert.equal(metrics.M1.unknown, 1);
+});
+
+test('507 SC8: the metrics CLI still reads legacy guard orders, observations and push logs', (t) => {
+  const { stateDir, env } = fixture(t);
+  const first = push(1, [required('unit', 'passed')], [required('unit', 'failed')]);
+  const second = push(2, [required('unit', 'failed')], [required('unit', 'failed')]);
+  const key = storageKey(first.pr);
+  const rounds = path.join(stateDir, 'rounds');
+  fs.mkdirSync(rounds, { recursive: true });
+  fs.writeFileSync(path.join(rounds, `${key}.jsonl`), [first, { type: 'resume', id: 'resume:fixture',
+    pr: first.pr, at: at(1) }, second].map((entry) => `${JSON.stringify(entry)}\n`).join(''));
+  atomicJson(path.join(stateDir, 'guard', `${key}.json`), {
+    pr: first.pr, observations: { [first.id]: { enteredAt: at(0) }, [second.id]: { enteredAt: at(0) } },
+  });
+  const id = storageKey('legacy-swap');
+  atomicJson(path.join(stateDir, 'outbox', 'orders', `${id}.json`), {
+    id, type: 'swap', pr: first.pr, head: second.after_head, reason: 'legacy fixture',
+    created_at: at(3), attempts: 1, delivered: true, payload: {},
+  });
+  atomicJson(path.join(stateDir, 'outbox', 'receipts', `${id}.json`), { id, result: 'created', at: at(4) });
+  const result = spawnSync(process.execPath, ['watchers/steward/bin/steward-metrics.mjs', '--since', since],
+    { env, encoding: 'utf8', timeout: 5000 });
+  assert.equal(result.status, 0, result.stderr);
+  const metrics = JSON.parse(result.stdout);
+  assert.deepEqual(metrics.M1, { samples: 2, p50: 1, p75: 2, p90: 2, unknown: 0 });
+  assert.equal(metrics.M2, 0.5);
+  assert.equal(metrics.M3, 0.5);
+  assert.equal(metrics.M4, 1);
+  assert.equal(metrics.M5.swaps, 1);
 });

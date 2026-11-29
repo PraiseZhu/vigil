@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -153,6 +154,37 @@ class StewardScriptTest(unittest.TestCase):
             self.assertNotIn(order_id, message)
         self.assert_delivery([standby], True)
         self.assert_delivery(legacy, False)
+
+    def test_archive_redelivery_uses_same_order_and_stops_after_timeout(self):
+        order_id, = self.seed(count=1, types=["archive_follower"])
+        order_file = self.outbox / "orders" / f"{order_id}.json"
+
+        def set_age(minutes):
+            order = json.loads(order_file.read_text())
+            order["created_at"] = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+            order_file.write_text(json.dumps(order), encoding="utf-8")
+
+        set_age(1)
+        first, frames = self.run_host()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        first_key = frames[0]["params"]["idempotency_key"]
+        self.assertIn(f"指令 {order_id} / archive_follower", frames[0]["params"]["message"])
+        self.assert_delivery([order_id], True)
+        _, frames = self.run_host()
+        self.assertEqual([item["type"] for item in frames], ["complete"])
+
+        set_age(11)
+        retried, frames = self.run_host()
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertNotEqual(frames[0]["params"]["idempotency_key"], first_key)
+        self.assertIn(f"指令 {order_id} / archive_follower", frames[0]["params"]["message"])
+        self.assertEqual(json.loads(order_file.read_text())["attempts"], 2)
+
+        set_age(31)
+        expired, frames = self.run_host()
+        self.assertEqual(expired.returncode, 0, expired.stderr)
+        self.assertEqual([item["type"] for item in frames], ["complete"])
+        self.assertEqual(len(list((self.outbox / "orders").iterdir())), 1)
 
     def test_sc4_tick_failure_uses_stderr_only_and_never_dispatches(self):
         ids = self.seed()

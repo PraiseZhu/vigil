@@ -10,9 +10,10 @@ import { loadProfile } from './bin/profile.mjs';
 import { coverage } from './bin/stages/coverage.mjs';
 import { applyAck } from './bin/steward-ack.mjs';
 import { lookupOwner } from './bin/steward-owner.mjs';
-import { runSteward } from './bin/steward.mjs';
-import { withPrLock, writePr } from './bin/state.mjs';
-import { BASE, check, connection, fixtureClient, pull, row } from './fixtures/pulls.mjs';
+import { main, runSteward } from './bin/steward.mjs';
+import { atomicJson, storageKey, withPrLock, writePr } from './bin/state.mjs';
+import { readRounds } from './bin/round-log.mjs';
+import { BASE, check, connection, fixtureClient, pull, row, thread } from './fixtures/pulls.mjs';
 
 const REPO = 'example-org/example-repo';
 const PR = `${REPO}#7`;
@@ -313,6 +314,117 @@ test('coverage reports a locked middle PR and still handles both neighbors', asy
   await withPrLock(stateDir, `${REPO}#8`, () => tick(0, fact(), fact(8), fact(9)));
   assert.deepEqual(orders('ensure_follower').map(({ pr }) => pr).sort(), [PR, `${REPO}#9`]);
   assert.ok(log.some((line) => line.includes(`${REPO}#8`) && line.includes('state locked')));
+});
+
+test('507 SC1: eight repair pushes keep coverage active for conflict, repeated CI failure and repeated review', async (t) => {
+  for (const reason of ['conflict', 'ci', 'review']) {
+    const { stateDir, profile, orders } = setup(t);
+    profile.policies[REPO].trustedReviewers = ['app/example-reviewer'];
+    let head = HEAD;
+    let minute = 0;
+    const client = fixtureClient({ listed: [row(7)], get: () => pull(7, {
+      head,
+      ...(reason === 'conflict' ? { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' } : {}),
+      checks: reason === 'ci' ? [check('unit', 'FAILURE')] : [],
+      threads: reason === 'review' ? [thread('仍未修好', { outdated: false })] : [],
+    }) });
+    const tick = () => runSteward({ command: 'tick', client, profile, now: () => at(minute), log: () => {} });
+    for (minute = 0; minute <= 8; minute += 1) {
+      if (minute) head = minute.toString(16).repeat(40);
+      const { prs } = await tick();
+      assert.equal(prs[0].classification, '要修', reason);
+      assert.ok(orders('ensure_follower').some((order) => order.head === head), reason);
+    }
+    assert.equal(readRounds(stateDir, PR).filter(({ type }) => type === 'push').length, 8, reason);
+    assert.deepEqual(readOrders(stateDir, { includeRetired: true }).map(({ type }) => type), Array(9).fill('ensure_follower'), reason);
+  }
+});
+
+test('507 SC2: all retired orders return the withdrawn-order error and leave disk state untouched', async (t) => {
+  const { stateDir, cli, orders } = setup(t);
+  writePr(stateDir, PR, { ...recorded, halted: true });
+  writeFollower(stateDir, PR, original);
+  for (const [type, result] of [['checkpoint', 'delivered'], ['swap', 'created'], ['stop_and_notify', 'delivered']]) {
+    const id = storageKey(type);
+    atomicJson(path.join(stateDir, 'outbox', 'orders', `${id}.json`), {
+      id, pr: PR, head: HEAD, type, reason: 'legacy fixture', attempts: 0, delivered: false,
+      created_at: at(0).toISOString(), payload: {},
+    });
+    const before = fs.readdirSync(stateDir, { recursive: true }).sort().filter((file) => file.endsWith('.json'))
+      .map((file) => [file, fs.readFileSync(path.join(stateDir, file), 'utf8')]);
+    const ack = cli('steward-ack', '--order', id, '--result', result, '--device', 'OtherDevice', '--session', 'other-session');
+    assert.equal(ack.status, 2);
+    assert.match(ack.stderr, /order not found/);
+    assert.deepEqual(fs.readdirSync(stateDir, { recursive: true }).sort().filter((file) => file.endsWith('.json'))
+      .map((file) => [file, fs.readFileSync(path.join(stateDir, file), 'utf8')]), before);
+  }
+  assert.deepEqual(orders(), []);
+});
+
+test('507 SC3/SC5/SC7: merged cleanup fails closed on partial discovery and previews without writes', async (t) => {
+  const { stateDir, profile, orders, log } = setup(t);
+  const write = (number, follower) => writeFollower(stateDir, `${REPO}#${number}`, follower);
+  write(7, original);
+  write(8, { ...original, device: null });
+  write(9, { ...original, session: '' });
+  writePr(stateDir, `${REPO}#10`, recorded);
+  profile.owners = ['example-owner'];
+  const probes = [];
+  let searchFailed = true;
+  const client = fixtureClient({ listed: [], get: (repo, number) => {
+    probes.push([repo, number]);
+    return pull(number, { state: 'MERGED' });
+  } });
+  client.searchOpenPullsByOwner = async () => {
+    if (searchFailed) throw new Error('incomplete search');
+    return [];
+  };
+  const tick = (minute) => runSteward({ command: 'tick', client, profile,
+    now: () => at(minute), log: (line) => log.push(line) });
+  assert.deepEqual((await tick(0)).discoveryErrors, [{ scope: 'owner:example-owner', reason: 'incomplete search' }]);
+  assert.deepEqual(probes, []);
+  assert.ok(readFollower(stateDir, PR));
+  assert.ok(readFollower(stateDir, `${REPO}#8`));
+  assert.deepEqual(orders(), []);
+  searchFailed = false;
+  const file = path.join(stateDir, '..', 'profile.json');
+  const beforeFiles = fs.readdirSync(stateDir, { recursive: true }).sort();
+  const output = [];
+  assert.equal(await main(['tick', '--dry-run'], { client, env: { STEWARD_PROFILE: file },
+    log: () => {}, output: (line) => output.push(JSON.parse(line)) }), 0);
+  assert.deepEqual(output[0].plannedOrders.map(({ type, pr }) => [type, pr]), [['archive_follower', PR]]);
+  assert.deepEqual(fs.readdirSync(stateDir, { recursive: true }).sort(), beforeFiles);
+  assert.deepEqual(orders(), []);
+
+  await tick(1);
+  const [archive] = orders();
+  assert.deepEqual([archive.type, archive.pr], ['archive_follower', PR]);
+  assert.equal(readFollower(stateDir, `${REPO}#8`), null);
+  assert.equal(readFollower(stateDir, `${REPO}#9`), null);
+  await markDelivered(stateDir, archive.id);
+  await tick(31);
+  assert.deepEqual(orders().map(({ id }) => id), [archive.id]);
+  assert.ok(readFollower(stateDir, PR));
+  assert.ok(log.some((line) => line.includes('archive_follower 超时未回执')));
+});
+
+test('507 SC5: every archive receipt is terminal and a stale ack cannot clear a replacement', async (t) => {
+  for (const result of ['archived', 'skipped', 'gone', 'failed']) {
+    const { stateDir, profile, orders, cli } = setup(t);
+    writeFollower(stateDir, PR, original);
+    const client = fixtureClient({ listed: [], get: () => pull(7, { state: 'MERGED' }) });
+    await runSteward({ command: 'tick', client, profile, now: () => at(0), log: () => {} });
+    const [order] = orders('archive_follower');
+    const receipt = cli('steward-ack', '--order', order.id, '--result', result, '--note', 'fixture reason');
+    assert.equal(receipt.status, 0, receipt.stderr);
+    assert.equal(readReceipt(stateDir, order.id).result, result);
+    assert.equal(readReceipt(stateDir, order.id).note, 'fixture reason');
+    assert.equal(readFollower(stateDir, PR), null);
+    writeFollower(stateDir, PR, dedicated);
+    assert.equal(cli('steward-ack', '--order', order.id, '--result', 'archived').status, 0);
+    assert.equal(readReceipt(stateDir, order.id).result, result);
+    assert.equal(readFollower(stateDir, PR).session, dedicated.session);
+  }
 });
 
 test('SC2: a configured follower reply restarts the five-minute check timer', async (t) => {

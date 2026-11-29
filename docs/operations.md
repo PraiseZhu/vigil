@@ -225,3 +225,10 @@ git -C <配置插件仓> show <backupRef>:<file>
 - 正常 complete 仍要求当前 head 的绿 CI。只有严格校验通过的 terminal no-change 回执可以跳过该条件；它也不会写入 feedback ledger，不会把审查意见标成已裁定。PR 重开后，旧终态回执只作为历史完成，原反馈可以重新派发。
 - **没改代码、必需检查失败时的那一次重跑。** `finalize` / `recheck` 对同一个 head 只重跑一次失败的 Actions run（`gh run rerun --failed`），结果先记 `waiting-ci`。之后再调用时先读这次重跑的 run：还在排队或运行中，或已经成功结束（手上的检查快照是旧的），继续记 `waiting-ci`（原因 `waiting for the one no-change CI rerun to finish`），不通知；run 已结束且不是成功、run 读不到、或重跑发起超过 2 小时，才记 `blocked external`（`required CI still failed after one no-change retrigger`）。
 - 已在派发队列里的任务不受影响；派发后 PR 才关闭时，finalize 的终态分支就是正常收口路径。watcher 在 closedown 时也会消费关闭后晚到的合法终态回执。
+
+## 11. PR 总管：扩大巡检与合并后归档
+
+1. 合入后由上线负责人备份仓外的总管配置、状态及伙伴说明。用 `owners` 配置自己负责的账号，用 `botScopes` 只允许自己负责的个人或点名仓里的机器人；不要给仅巡检个人作者的上游组织开整仓机器人范围。保留原有 `authors`、`repos`、排除清单和杂活策略。旧 `guard` 可移除，轮次日志和历史指令不需要迁移。
+2. 核对常驻机 GitHub 插件设置了「跟进模型」，并确认新发现的目标仓已在该机登记对应项目。先跑 `steward.mjs scan` 和 `steward.mjs tick --dry-run`，检查 `discoveryErrors` 为空、范围内外的机器人判定正确、`plannedOrders` 不包含无登记或关闭未合并的 PR。
+3. 部署时让巡检脚本和伙伴说明一起更新。首轮确认旧守门指令不再投递，用一条合规的测试 PR 核对开工消息、实际跟进模型、合并后的归档回执和登记清理；另核对置顶或仍跟进其他开放 PR 的会话不会被归档。归档超时看巡检日志。
+4. 回滚时先暂停巡检，按部署前备份恢复脚本、伙伴说明及兼容状态后再启用旧版。旧版不识别新归档指令；不要把新版 outbox 直接交还旧版。保留新版状态与回执备查，已归档的会话不会随代码回滚自动恢复。
