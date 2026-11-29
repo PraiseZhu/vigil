@@ -40,6 +40,25 @@ test('companion instructions cover lookup, delivery, handoff and owner query', (
   assert.match(sections.get('归属查询'), /steward-owner\.mjs --pr/);
 });
 
+test('505 SC3: all dedicated creations require explicit routes, limited fallback and runtime readback', () => {
+  const body = sections.get('新建专属会话');
+  assert.match(body, /`node watchers\/steward\/bin\/steward-follower-session\.mjs`.*`STEWARD_PROFILE`.*`followerSession`/);
+  assert.match(body, /读取失败.*回 `failed`.*不新建/);
+  assert.match(body, /`send_to_session`[\s\S]*必传/);
+  for (const [argument, field] of [['agent_kind', 'agentKind'], ['model', 'model'], ['effort', 'effort'], ['provider_device_id', 'providerDeviceIds']]) {
+    assert.match(body, new RegExp('`' + argument + '` 取 `followerSession\\.' + field + '`'));
+  }
+  assert.match(body, /不允许省略.*默认/);
+  assert.match(body, /按 `providerDeviceIds` 顺序.*仅在.*`PROVIDER_ROUTE_UNAVAILABLE`.*换下一个/);
+  assert.match(body, /全部网关失败.*回 `failed`.*每个.*错误/);
+  assert.match(body, /其他错误.*不换网关/);
+  assert.match(body, /`get_session_runtime`.*模型.*强度.*[\s\S]*一致.*定时任务是活动的才回 `created`/);
+  assert.match(body, /不一致.*回 `failed`.*不另建会话/);
+  assert.match(sections.get('ensure_follower'), /没有原会话按专属流程建成后回 `created`/);
+  assert.match(sections.get('takeover'), /仍离线才走专属新建流程/);
+  assert.match(sections.get('swap'), /再走专属新建流程/);
+});
+
 test('SC9: Feishu notices name the companion own Feishu tool, never send_text', () => {
   assert.equal(prompt.includes('send_text'), false);
   assert.equal([...prompt.matchAll(/`cindy_feishu_bot` 的 `send_message_to_user`/g)].length, 2);

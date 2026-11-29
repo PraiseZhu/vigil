@@ -32,6 +32,9 @@ export function fixture(t) {
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const profile = path.join(directory, 'profile.json');
   const stateDir = path.join(directory, 'state');
-  fs.writeFileSync(profile, JSON.stringify({ stateDir, repos: [REPO], authors: ['ExampleUser'] }));
+  fs.writeFileSync(profile, JSON.stringify({
+    stateDir, repos: [REPO], authors: ['ExampleUser'],
+    followerSession: { agentKind: 'codex', model: 'example-model', effort: 'high', providerDeviceIds: ['example-gateway'] },
+  }));
   return { directory, stateDir, env: { STEWARD_PROFILE: profile } };
 }

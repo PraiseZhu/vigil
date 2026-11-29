@@ -150,6 +150,7 @@ test('SC8: CLI tick --dry-run lists each planned action and writes nothing', asy
   const profileFile = path.join(ctx.root, 'profile.json');
   const policy = { ...ctx.profile.policies[REPO], infraPatterns: ['runner lost'], severityPatterns: { P3: ['P3'] } };
   fs.writeFileSync(profileFile, JSON.stringify({ ...ctx.profile, policies: { [REPO]: policy },
+    followerSession: { agentKind: 'codex', model: 'example-model', effort: 'high', providerDeviceIds: ['example-gateway'] },
     github: { mode: 'app', appId: 1, installationId: 2, privateKeyFile: 'unused.pem' } }));
   const output = [];
   assert.equal(await main(['tick', '--dry-run'], {

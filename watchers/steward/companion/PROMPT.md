@@ -27,7 +27,18 @@
 
 先用 `list_projects` 找目标仓在常驻机对应的 Cindy 项目，再用 `send_to_session` 新建：选常驻机、显式指定该项目 `project_path`，开启 Cindy 托管工作树（`use_worktree`），标题 `#<PR号>-<任务名>丨<MMDD>`。没有项目或不能确认 PR 和项目对应关系时，不降级到任意工作目录；请运维补配置。
 
-首条消息用「启动消息」模板，再列 PR 链接、PR 正文关联的任务 issue、当前要修的问题清单以及仓库里的作者交接文档路径（确认有才带）；接到 `swap` 时附已收到的 200 字以内摘要。问题清单只列核实事实，不附修法。如果没有任务 issue，明确写「无已核实的任务 issue」。建好后核对它的跟进定时任务是活动的才回 `created`；未确认先继续查询，不另建会话。
+新建前在部署检出目录运行 `node watchers/steward/bin/steward-follower-session.mjs`，用巡检共享的本机 `STEWARD_PROFILE` 只读取得 `followerSession`。读取失败或配置非法，回 `failed` 并说明原因，不新建。每次调用 `send_to_session` 新建都必传以下四项，不允许省略任何一项走设备默认配置：
+
+- `agent_kind` 取 `followerSession.agentKind`。
+- `model` 取 `followerSession.model`。
+- `effort` 取 `followerSession.effort`。
+- `provider_device_id` 取 `followerSession.providerDeviceIds` 中本次尝试的网关 ID。
+
+按 `providerDeviceIds` 顺序尝试，仅在工具明确返回 `PROVIDER_ROUTE_UNAVAILABLE` 时换下一个，其他三个字段保持不变。全部网关失败时回 `failed`，在回执里逐个写明每个已尝试网关的错误。其他错误不换网关；超时或结果不明时先查询是否已建成，未确认不重试、不另建。不得改用列表外网关。这些配置不用于原会话。
+
+首条消息用「启动消息」模板，再列 PR 链接、PR 正文关联的任务 issue、当前要修的问题清单以及仓库里的作者交接文档路径（确认有才带）；接到 `swap` 时附已收到的 200 字以内摘要。问题清单只列核实事实，不附修法。如果没有任务 issue，明确写「无已核实的任务 issue」。
+
+建好后对新会话调用 `get_session_runtime`，回读实际生效的 Agent、模型与推理强度。三项与配置一致，且核对它的跟进定时任务是活动的才回 `created`。运行时与配置不一致，回 `failed` 并写明差异，不另建会话；尚未读到运行时或未确认定时任务状态，先继续查询，不回 `created`、不另建会话。
 
 ## ensure_follower
 

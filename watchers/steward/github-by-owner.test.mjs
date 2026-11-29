@@ -21,6 +21,7 @@ function setup(t) {
   const repos = [USER_REPO, REPO, GH_REPO];
   const settings = {
     authors: [USER.login], repos, stateDir: 'state', discoverByAuthor: true,
+    followerSession: { agentKind: 'codex', model: 'example-model', effort: 'high', providerDeviceIds: ['example-gateway'] },
     policies: Object.fromEntries(repos.map((repo) => [repo, {
       trustedReviewers: [REVIEWER.login],
       severityPatterns: { P3: ['P3'] },

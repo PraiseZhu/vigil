@@ -21,6 +21,7 @@ function setup(t, { login, followerLogin = 'ExampleUser', stateIsFile = false, g
   if (stateIsFile) fs.writeFileSync(state, '');
   fs.writeFileSync(profile, JSON.stringify({
     authors: ['ExampleUser'], repos: [REPO], stateDir: 'state', github,
+    followerSession: { agentKind: 'codex', model: 'example-model', effort: 'high', providerDeviceIds: ['example-gateway'] },
     policies: { [REPO]: { chores: { followerLogin } } },
   }));
   const env = {

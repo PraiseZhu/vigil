@@ -45,6 +45,7 @@ function setup(t) {
   const file = path.join(directory, 'profile.json');
   fs.writeFileSync(file, JSON.stringify({
     authors: ['ExampleUser'], repos: [REPO], stateDir: 'state',
+    followerSession: { agentKind: 'codex', model: 'example-model', effort: 'high', providerDeviceIds: ['example-gateway'] },
     policies: { [REPO]: { chores: { followerLogin: 'ExampleUser' } } },
     presence: { commands: { ExampleDevice: 'exit 0' } },
   }));

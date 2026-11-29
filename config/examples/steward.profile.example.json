@@ -4,6 +4,12 @@
   "excludeRepos": ["example-org/ignored-repo"],
   "discoverByAuthor": true,
   "stateDir": "steward-state",
+  "followerSession": {
+    "agentKind": "claude-code",
+    "model": "claude-sonnet-5-5",
+    "effort": "high",
+    "providerDeviceIds": ["example-primary", "example-fallback"]
+  },
   "github": {
     "mode": "by-owner",
     "installations": {

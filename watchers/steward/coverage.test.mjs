@@ -236,6 +236,7 @@ test('profile loads and validates presence commands used by the coverage stage',
   const file = path.join(directory, 'profile.json');
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const config = { authors: ['ExampleUser'], repos: ['example-org/example-repo'], stateDir: 'state',
+    followerSession: { agentKind: 'codex', model: 'example-model', effort: 'high', providerDeviceIds: ['example-gateway'] },
     presence: { commands: { ExampleDevice: 'exit 0' } }, github: { mode: 'gh' },
     policies: { 'example-org/example-repo': { chores: { followerLogin: 'ExampleUser' } } } };
   fs.writeFileSync(file, JSON.stringify(config));

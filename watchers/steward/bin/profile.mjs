@@ -6,6 +6,8 @@ export const REPO = /^[a-z\d][a-z\d-]*\/(?!\.{1,2}$)[a-z\d_.-]+$/i;
 const AUTHOR = /^(?:app\/)?[a-z\d][a-z\d-]*$/i;
 const OWNER = /^[a-z\d][a-z\d-]*$/i;
 const SEVERITIES = ['low', 'medium', 'high', 'critical'];
+const AGENT_KINDS = ['claude-code', 'codex', 'pi'];
+const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 function requireConfig(profile, key) {
   if (profile[key] == null || profile[key] === '') throw new Error(`缺少必需配置「${key}」`);
@@ -162,6 +164,24 @@ export function appForRepo(github, repo) {
   return Object.hasOwn(github.installations, owner) ? github.installations[owner] : undefined;
 }
 
+function parseFollowerSession(value) {
+  const { agentKind, model, effort, providerDeviceIds } = object(value, 'followerSession');
+  if (!AGENT_KINDS.includes(agentKind)) {
+    throw new Error(`配置「followerSession.agentKind」必须是 ${AGENT_KINDS.join('、')} 之一`);
+  }
+  if (typeof model !== 'string' || !model.trim()) {
+    throw new Error('配置「followerSession.model」必须是非空字符串');
+  }
+  if (!EFFORTS.includes(effort)) {
+    throw new Error(`配置「followerSession.effort」必须是 ${EFFORTS.join('、')} 之一`);
+  }
+  if (!Array.isArray(providerDeviceIds) || !providerDeviceIds.length
+    || !providerDeviceIds.every((id) => typeof id === 'string' && id.trim())) {
+    throw new Error('配置「followerSession.providerDeviceIds」必须是非空字符串组成的非空数组');
+  }
+  return { agentKind, model, effort, providerDeviceIds };
+}
+
 export function loadProfile({ env = process.env, file = env.STEWARD_PROFILE } = {}) {
   if (!file) throw new Error('缺少必需配置「STEWARD_PROFILE」：请指定本机配置文件');
   const profile = object(JSON.parse(fs.readFileSync(file, 'utf8')), 'profile');
@@ -182,6 +202,7 @@ export function loadProfile({ env = process.env, file = env.STEWARD_PROFILE } = 
   }));
   return {
     authors, repos, excludeRepos, discoverByAuthor, policies,
+    followerSession: parseFollowerSession(requireConfig(profile, 'followerSession')),
     presence: parsePresence(profile.presence),
     stateDir: path.resolve(directory, stateDir),
     github,

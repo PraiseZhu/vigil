@@ -30,6 +30,12 @@ class StewardScriptTest(unittest.TestCase):
             "authors": ["ExampleUser"],
             "repos": ["example-org/example-repo"],
             "stateDir": "state",
+            "followerSession": {
+                "agentKind": "codex",
+                "model": "example-model",
+                "effort": "high",
+                "providerDeviceIds": ["example-gateway"],
+            },
         }), encoding="utf-8")
         fake_gh = self.home / "gh"
         shutil.copyfile(HERE / "fixtures/script/fake-gh.sh", fake_gh)

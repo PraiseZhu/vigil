@@ -297,6 +297,7 @@ test('SC6 and SC7: dry-run lists new writes without calling them; a real sync lo
   const file = path.join(directory, 'profile.json');
   fs.writeFileSync(file, JSON.stringify({
     stateDir, authors: [USER.login], repos: [REPO],
+    followerSession: { agentKind: 'codex', model: 'example-model', effort: 'high', providerDeviceIds: ['example-gateway'] },
     github: { mode: 'app', appId: 1, installationId: 2, privateKeyFile: 'unused.pem' },
     policies: { [REPO]: { trustedReviewers: [REVIEWER.login], severityPatterns: { P1: ['P1'] },
       chores: { ...SYNC, ...REVERIFY, reverifiedSeverities: ['P1'] } } },
