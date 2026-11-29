@@ -11,11 +11,12 @@ const RESULTS = Object.freeze({
   nudge: ['delivered', 'gone', 'failed'],
   forward_blocker: ['delivered', 'gone', 'failed'],
   archive_follower: ['archived', 'skipped', 'gone', 'failed'],
+  stop_and_notify: ['delivered', 'failed'],
   notify_human: ['delivered', 'failed'],
 });
 
 export const ORDER_TYPES = Object.freeze(Object.keys(RESULTS));
-const RETIRED = new Set(['checkpoint', 'swap', 'stop_and_notify']);
+const RETIRED = new Set(['checkpoint', 'swap']);
 const ID = /^[a-f0-9]{64}$/;
 const HEAD = /^[a-f0-9]{40}$/i;
 

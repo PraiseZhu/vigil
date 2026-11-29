@@ -4,6 +4,8 @@
 
 所有工具先读当前参数 schema。下列 `node watchers/steward/bin/steward-ack.mjs` 和归属查询在部署检出目录执行，使用巡检和伙伴共享的本机 `STEWARD_PROFILE`。示例中的 `<…>` 需替换为核实过的值；`following`、`started`、`created` 必带 `--device` 和 `--session`，可以用 `--schedule` 附已核实的定时任务 ID，用 `--note` 写简短事实。回执命令必须成功才算记录；失败保留证据并报告，不重复执行已经完成的动作。
 
+开始处理指令前检查 `stateDir/prs/<PR键的SHA-256>.json`（PR 键格式为小写 `owner/repo#号`）。若该 PR 已标记 `halted: true`，只执行 `stop_and_notify`，不执行先前排队的修复指令；已合并的 `archive_follower` 仍可按归档规则收尾。
+
 ## 找原会话
 
 1. 查总管登记：用 `steward-owner.mjs --pr '<owner/repo#号>'`，有确切登记就先查对应设备与会话。
@@ -82,6 +84,14 @@
 发飞书前，对已登记的跟进方用 `get_chat_history`（跨电脑用 `deviceId::sessionId`，只查 `assistant`，倒序取最近一两条）核实它自己说的卡点。用不超过 120 字概括，不转发原始会话或敏感数据；读不到就写「未能读取跟进方说明」，照常发。
 
 用 `cindy_feishu_bot` 的 `send_message_to_user`（伙伴自己的飞书渠道）发一条通知：哪个 PR、指令无回执或停滞的已知事实、需要用户决定恢复跟进还是人工接手。飞书回执确认成功回 `delivered`；未确认或失败回 `failed`，不擅自改投其他群。
+
+`node watchers/steward/bin/steward-ack.mjs --order <ID> --result delivered`
+
+## stop_and_notify
+
+用 `send_to_session` 要求已核实的跟进方停止本 PR 的修复与跟进，用 `schedule_get` 核对已停止。发飞书前对已登记的跟进方用 `get_chat_history` 读取最近一两条回复，在通知中概括它自己说的卡点，不超过 120 字；读不到就写「未能读取跟进方说明」，照常发。
+
+用 `cindy_feishu_bot` 的 `send_message_to_user` 在伙伴自己的飞书渠道通知：PR 链接、达到停手阈值、已核实的卡点和是否需要用户接手。停止及飞书均核实成功回 `delivered`；失败回 `failed`，写清失败步骤。不重复派发修复，也不替用户恢复。
 
 `node watchers/steward/bin/steward-ack.mjs --order <ID> --result delivered`
 

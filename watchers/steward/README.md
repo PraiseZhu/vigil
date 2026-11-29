@@ -31,12 +31,12 @@ STEWARD_PROFILE=path/to/local-profile.json node watchers/steward/bin/steward.mjs
 | `policies.*.codeScanning` | `enabled` 默认关；`threshold` 默认 `high`，可选 `low/medium/high/critical`。非安全告警的 `note/warning/error` 折算为前三档。只采纳当前 PR 开放实例，若扫描的是合并提交，验证其头部父提交。 |
 | `policies.*.chores.followerLogin` | 可选，与杂活策略共用的 GitHub 登录名。该账号在 PR 讨论串里的新回复会重置停滞和在线催办计时；不配置就不按回复计时。 |
 | `presence.commands` | 可选，按原设备标识设置本机可信探测命令。退出 0 表示设备可能已恢复，覆盖阶段才发 `pause_original`；未配置、超时或非零退出均视为不可达。示例里的 `false` 不会触发暂停，请在仓外本机配置中替换成部署用探测命令。 |
-| `guard`、`policies.<repo>.guard` | 已废弃，存在时只记一行日志，不再生效。部署时可删除；不必改写原状态。 |
+| `guard.stopAfter`、`policies.<repo>.guard.stopAfter` | 修复推送仍未解决时的停手阈值，默认 11，仓级覆盖全局；须为正整数。旧 `checkpointAfter`、`swapAfterRedPushes`、`ignoreChecks` 只记一行废弃日志，不再生效。 |
 | `policies.<repo>.coverage` | `nudgeMinutes`、`notifyMinutes`、`waitNudgeMinutes` 都须为正整数，默认分别为 30、60、180 分钟。不改变离线满 15 分钟的接管门槛。 |
 
 在线跟进方有三种可核实的等待理由：PR 正文写了「合并顺序：等 #12 合入后」（跨仓可写 `example-org/example-repo#12`）且依赖 PR 尚未关闭；当前提交上已有必需检查排队或运行；失败的必需检查在基础分支最新提交上也失败。等待期间不发在线停滞通知，满等待提醒时间只提醒一次；最后一个理由消失后重新计算普通提醒和通知。等待期间仍会探查状态未确认的跟进方：满 5 分钟发探活，重试、无回执超时、离线满 15 分钟接管或会话消失后重新寻找跟进方都不受等待抑制。读取等待事实失败时记录原因，按没有等待理由处理。尚未出现的检查不算已排队。
 
-修复由跟进会话按 GitHub 插件的 `pr` 流程处理；推送轮次只用于度量，不触发检查点、换人或停手。
+修复由跟进会话按 GitHub 插件的 `pr` 流程处理。默认第 11 次修复推送后仍要修才停手并通知，不发中途检查点、不换人。同一段只通知一次；只有明确运行 `node watchers/steward/bin/steward-resume.mjs --pr 'owner/repo#号'` 才恢复修复并重新计数。
 
 回复时间下界按顺序取第一个有效值：上一拍看到旧 head 的时间（与本轮相差不超过 30 分钟）、新 head 最早的 GitHub 检查时间（检查套件创建、检查开始或状态创建）、本轮观察到推送的时间。走后两条时每拍记录使用哪一条及原因。用上一拍时间可能把实际推送前、最多一拍间隔内的回复算进来。
 
@@ -48,11 +48,11 @@ STEWARD_PROFILE=path/to/local-profile.json node watchers/steward/bin/steward.mjs
 
 以小写 `owner/repo#号` 为 PR 主键，用其 SHA-256 作为文件名。 `state.mjs` 的 `readPr`、`writePr`、`withPrLock` 使用同一键；读取再更新须在同一把 PR 锁内，跨进程争锁失败显式报告。进程被强杀后如有残留锁，只能在确认对应进程已经退出后清除；不要删正在持有的锁。
 
-- `prs/<key>.json`：`pr`、`head`、`classification`、`required_checks`、`observed_at`、`push_sequence`。旧的 `halted` 不影响巡检。读失败和排除结果不改已确认状态。
+- `prs/<key>.json`：`pr`、`head`、`classification`、`required_checks`、`observed_at`、`push_sequence` 和 `halted`。旧版本已停手的 PR 升级后仍停手。读失败和排除结果不改已确认状态。
 - `rounds/<key>.jsonl`：每行一个事件，`round-log.mjs` 提供 `readRounds(directory, pr)`、`appendRound(directory, pr, event)`。追加须持 PR 锁。 `push` 有 `id`、`type`、`pr`、`at`、`before_head`、`after_head`、`before_classification`、`before_observed_at`、`before_required_checks`、`after_required_checks`；旧记录可缺 `before_observed_at`。首读/同头不追加。先追加后替换状态，重做同次转换不会重复记。
 - `outbox/orders/<id>.json`：`{id, type, pr, head, reason, created_at, attempts, delivered, payload}`。用 `makeOrder` 生成：同一 PR、头、类型、`dedupeKey` 得到同一 ID。 `writeOrder` 不覆盖已有指令，`readOrder`、`readOrders` 读回。 `markDelivered` 标记一次投递并增加次数。
 - `outbox/receipts/<id>.json`：`writeReceipt`、`readReceipt` 使用独立回执文件，保留指令结构不变。回执类型必须匹配指令类型。
 
-覆盖阶段使用 `ensure_follower`、`check_follower`、`takeover`、`pause_original`、`nudge`、`forward_blocker`、`notify_human` 和 `archive_follower`。旧的 `checkpoint`、`swap`、`stop_and_notify` 只供历史度量读取，不再投递或接受回执。
+覆盖阶段使用 `ensure_follower`、`check_follower`、`takeover`、`pause_original`、`nudge`、`forward_blocker`、`notify_human` 和 `archive_follower`。停手发 `stop_and_notify`，已有未回执的停手指令仍可投递。旧的 `checkpoint` 和 `swap` 只供历史度量读取，不再投递或接受回执。
 
 确认 PR 已合并后，巡检为有完整登记的跟进方写一条归档指令；伙伴核实会话空闲、未置顶、没有其他开放 PR、本 PR 的定时跟进已停等条件后才归档。终态回执清除该跟进登记，超时只记日志。关闭但未合并只清登记，不归档。`tick --dry-run` 在 `plannedOrders` 列出本次会新增的归档指令，不写状态。

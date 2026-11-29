@@ -79,7 +79,7 @@ test('SC5 and SC6: online escalation and delivery retries are time based', () =>
   assert.deepEqual(retry.map(({ type, payload }) => [type, payload.attempt]), [['check_follower', 2]]);
 });
 
-test('507 SC2/SC5: stage confirms a closed PR before clearing it and ignores legacy halted state', async () => {
+test('507 SC2/SC5: stage confirms a closed PR before clearing it and respects legacy halted state', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'steward-coverage-'));
   const profile = { stateDir: directory };
   const now = () => BASE;
@@ -94,7 +94,7 @@ test('507 SC2/SC5: stage confirms a closed PR before clearing it and ignores leg
     assert.deepEqual(readOrders(directory), []);
     writePr(directory, PR, { ...state(), classification: '要修', halted: true });
     await coverage({ profile, facts: [fact()], now, log: () => {} });
-    assert.deepEqual(readOrders(directory).map(({ type }) => type), ['ensure_follower']);
+    assert.deepEqual(readOrders(directory), []);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

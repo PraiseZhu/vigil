@@ -18,7 +18,7 @@ import path from 'node:path';
 import { loadProfile } from './profile.mjs';
 import { main } from './steward.mjs';
 import { archiveDelivery, isRetiredOrder, markDelivered, readOrder, readOrders, readReceipt } from './outbox.mjs';
-import { atomicJson } from './state.mjs';
+import { atomicJson, readPr } from './state.mjs';
 
 if (process.argv[1] === 'tick') {
   let scan;
@@ -30,7 +30,7 @@ if (process.argv[1] === 'tick') {
     .filter((order) => !readReceipt(stateDir, order.id))
     .filter((order) => order.type === 'archive_follower'
       ? !scan.discoveryErrors.length && archiveDelivery(order, now) === 'due'
-      : !order.delivered);
+      : !order.delivered && (order.type === 'stop_and_notify' || !readPr(stateDir, order.pr)?.halted));
   atomicJson(path.join(stateDir, 'last-scan.json'), {
     scanned_at: new Date().toISOString(), ...scan,
   });
@@ -61,6 +61,7 @@ ACTIONS = {
     "nudge": "请已登记的跟进方跑一轮。",
     "forward_blocker": "把已核实的阻塞事实转给跟进方。",
     "archive_follower": "复核已合并与会话的归档条件，只归档载荷指定的跟进会话。",
+    "stop_and_notify": "让跟进方停止修复并通知用户。",
     "notify_human": "发一条飞书通知，请用户决定下一步。",
 }
 

@@ -247,7 +247,7 @@ test('SC7: dry-run CLI contract runs without GitHub writes or local writes', asy
   const logs = [];
   const output = [];
   assert.equal(await main(['tick', '--dry-run'], { env, client, log: (line) => logs.push(line), output: (line) => output.push(line) }), 0);
-  assert.deepEqual(logs, ['发现', '事实', '杂活：未启用', '覆盖：预览']);
+  assert.deepEqual(logs, ['发现', '事实', '杂活：未启用', '覆盖：预览', '守门：未启用']);
   assert.equal(JSON.parse(output[0]).prs[0].classification, '没事');
   assert.deepEqual(client.calls, ['listOpenPulls', 'searchOpenPullsByOwner', 'searchOpenPulls', 'searchOpenPulls', 'getPull', 'listBranchRules']);
   assert.equal(fs.existsSync(stateDir), false);
@@ -268,6 +268,7 @@ test('PR locks reject a concurrent writer and release after errors', async (t) =
 test('507 SC2/SC3/SC4/SC7: new and legacy profile fields are handled independently', (t) => {
   assert.deepEqual(profile.owners, ['exampleuser']);
   assert.deepEqual(profile.botScopes, ['exampleuser/*', REPO]);
+  assert.deepEqual(profile.guard, { stopAfter: 11 });
   for (const [field, values] of [
     ['owners', [[], [''], [123], ['app/example'], null]],
     ['botScopes', [['*'], ['ExampleUser'], ['ExampleUser/ex*'], ['ExampleUser/a/b'], [123], null]],
@@ -277,11 +278,21 @@ test('507 SC2/SC3/SC4/SC7: new and legacy profile fields are handled independent
       assert.throws(() => loadProfile({ env }), new RegExp(field));
     }
   }
+  for (const stopAfter of [0, 2.5, '11', null]) {
+    const global = localConfig(t, { guard: { stopAfter } });
+    const scoped = localConfig(t, { policies: { [REPO]: { guard: { stopAfter } } } });
+    assert.throws(() => loadProfile({ env: global.env }), /「guard\.stopAfter」/);
+    assert.throws(() => loadProfile({ env: scoped.env }), /policies\..*\.guard\.stopAfter/);
+  }
   const { env } = localConfig(t, { repos: [], discoverByAuthor: false,
-    owners: ['ExampleUser', 'EXAMPLEUSER'], guard: { stopAfter: 0 },
+    owners: ['ExampleUser', 'EXAMPLEUSER'], guard: { stopAfter: 4, checkpointAfter: 1, swapAfterRedPushes: 1 },
     policies: { [REPO]: { guard: { ignoreChecks: ['['] } } } });
   const logs = [];
   const loaded = loadProfile({ env, log: (line) => logs.push(line) });
   assert.deepEqual(loaded.owners, ['exampleuser']);
-  assert.deepEqual(logs, ['配置「guard」（含 policies.<repo>.guard）已废弃、不再生效']);
+  assert.deepEqual(loaded.guard, { stopAfter: 4 });
+  assert.deepEqual(loaded.policies[REPO].guard, { stopAfter: 4 });
+  assert.deepEqual(logs, ['配置「guard」的 checkpointAfter、swapAfterRedPushes、ignoreChecks 已废弃、不再生效']);
+  const override = localConfig(t, { guard: { stopAfter: 4 }, policies: { [REPO]: { guard: { stopAfter: 7 } } } });
+  assert.equal(loadProfile({ env: override.env }).policies[REPO].guard.stopAfter, 7);
 });

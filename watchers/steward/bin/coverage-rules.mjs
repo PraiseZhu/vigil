@@ -148,7 +148,7 @@ export function decideCoverage({
   const head = (fact?.head ?? state?.head ?? '').toLowerCase();
   const repair = fact?.classification === '要修';
   const waiting = ['要修', '等待中'].includes(fact?.classification) && (fact.waitReasons?.length ?? 0) > 0;
-  if ((!repair && !waiting) || !/^[a-f0-9]{40}$/.test(head)) return [];
+  if ((!repair && !waiting) || state?.halted === true || !/^[a-f0-9]{40}$/.test(head)) return [];
 
   const waitEnded = timestamp(state.coverage?.wait_ended_at);
   const lostFollowerOrder = state.coverage?.lost_follower_order;

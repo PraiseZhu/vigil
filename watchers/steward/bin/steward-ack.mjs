@@ -23,6 +23,7 @@ export function parseAckArgs(argv) {
 }
 
 function receiptFollower(order, flags, at) {
+  if (order.type === 'stop_and_notify') return null;
   const previous = readFollower(order.stateDir, order.pr);
   if (order.type === 'ensure_follower' && REQUIRED_SESSION_RESULTS.has(flags.result)) {
     return writeFollower(order.stateDir, order.pr, {

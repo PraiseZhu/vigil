@@ -13,7 +13,7 @@ const restrictions = [
 ];
 
 test('SC5: every wire order has a section, a Cindy tool and an ack example', () => {
-  assert.equal(ORDER_TYPES.length, 8);
+  assert.equal(ORDER_TYPES.length, 9);
   for (const type of ORDER_TYPES) {
     const body = sections.get(type);
     assert.ok(body, `missing section: ${type}`);
@@ -39,12 +39,12 @@ test('companion instructions cover lookup, delivery, handoff and owner query', (
 
 test('SC9: Feishu notices name the companion own Feishu tool, never send_text', () => {
   assert.equal(prompt.includes('send_text'), false);
-  assert.equal([...prompt.matchAll(/`cindy_feishu_bot` 的 `send_message_to_user`/g)].length, 1);
+  assert.equal([...prompt.matchAll(/`cindy_feishu_bot` 的 `send_message_to_user`/g)].length, 2);
 });
 
 test('507 SC6: no retired instructions and a fail-closed follow model', () => {
-  for (const type of ['checkpoint', 'swap', 'stop_and_notify']) assert.equal(sections.has(type), false);
-  assert.doesNotMatch(prompt, /halted/);
+  for (const type of ['checkpoint', 'swap']) assert.equal(sections.has(type), false);
+  assert.match(prompt.split('## 找原会话')[0], /halted: true.*只执行 `stop_and_notify`.*archive_follower/);
   const body = sections.get('新建专属会话');
   assert.match(body, /pr_follow_settings[\s\S]*settings\.follow_model[\s\S]*model_agent_kind[\s\S]*model[\s\S]*effort[\s\S]*provider_id[\s\S]*agent_device_id[\s\S]*fast_mode[\s\S]*原样传给/);
   assert.match(body, /没有跟进模型、读不到[\s\S]*不建会话[\s\S]*failed[\s\S]*原始错误[\s\S]*不落默认，也不换网关/);
@@ -63,6 +63,7 @@ test('507 SC6: the startup message reads context then narrows work and verifies'
 
 test('507 SC6: notices include follower evidence and archive checks all five gates', () => {
   assert.match(sections.get('notify_human'), /get_chat_history.*最近一两条.*卡点.*120 字.*未能读取跟进方说明/);
+  assert.match(sections.get('stop_and_notify'), /send_to_session.*停止.*schedule_get.*get_chat_history.*最近一两条.*卡点.*120 字.*未能读取跟进方说明/);
   const body = sections.get('archive_follower');
   const gates = body.split('\n').filter((line) => /^\d\. /.test(line));
   assert.equal(gates.length, 5);

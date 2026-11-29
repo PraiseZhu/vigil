@@ -2,6 +2,7 @@
   "authors": ["ExampleUser", "app/example-qa"],
   "owners": ["ExampleUser"],
   "botScopes": ["ExampleUser/*", "example-org/example-repo"],
+  "guard": { "stopAfter": 11 },
   "repos": ["example-org/example-repo"],
   "excludeRepos": ["example-org/ignored-repo"],
   "discoverByAuthor": true,

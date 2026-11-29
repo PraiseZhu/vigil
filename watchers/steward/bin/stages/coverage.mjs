@@ -17,6 +17,7 @@ function removePending(directory, fact, { waiting = false, onlyIdle = false, los
   for (const order of orders) {
     if (order.pr !== fact.pr || readReceipt(directory, order.id)) continue;
     if (order.type === 'archive_follower') continue;
+    if (order.type === 'stop_and_notify' && MANAGED.has(fact.classification)) continue;
     if (waiting && order.type === 'nudge' && order.payload?.dedupeKey?.startsWith('wait:nudge:')) continue;
     if (waiting && isFollowerRecoveryOrder(order, lostFollowerOrder)) continue;
     if (waiting && order.type === 'notify_human' && order.payload?.retryRoot
@@ -156,7 +157,7 @@ async function handleFact({ profile, fact, dryRun, now }) {
   const orders = readOrders(directory);
   const receipts = new Set(orders.filter((order) => readReceipt(directory, order.id)).map((order) => order.id));
   const originalDevice = follower?.original?.device;
-  const presenceAvailable = !dryRun && follower?.takeover === true
+  const presenceAvailable = !dryRun && !state.halted && follower?.takeover === true
     && !follower.original_paused_at && Boolean(originalDevice)
     && probePresence({ profile, device: originalDevice });
   const actions = decideCoverage({ fact, state: nextState, follower, orders, receipts, now, presenceAvailable,
