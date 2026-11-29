@@ -85,10 +85,14 @@ export async function guard({ profile, facts, dryRun, log = console.error, now =
         if (!state || state.head !== fact.head || state.classification !== fact.classification) return;
         const at = now().toISOString();
         const rounds = readRounds(directory, fact.pr);
-        const file = guardFile(directory, fact.pr);
-        const previous = readJson(file);
-        const record = observe(previous, fact, state, rounds, at, log);
-        if (JSON.stringify(record) !== JSON.stringify(previous)) atomicJson(file, record);
+        try {
+          const file = guardFile(directory, fact.pr);
+          const previous = readJson(file);
+          const record = observe(previous, fact, state, rounds, at, log);
+          if (JSON.stringify(record) !== JSON.stringify(previous)) atomicJson(file, record);
+        } catch (error) {
+          log(`守门：${fact.pr} 度量观察失败：${error.message}`);
+        }
         if (state.halted || fact.classification !== '要修') return;
         const stopAfter = profile.policies?.[fact.repo.toLowerCase()]?.guard?.stopAfter ?? profile.guard?.stopAfter;
         const stop = decideStop({ state, stopAfter, rounds });

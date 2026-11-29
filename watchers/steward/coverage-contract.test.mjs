@@ -512,6 +512,40 @@ test('507 SC8: metrics retain delayed check results, reviewer confirmation and r
   });
 });
 
+test('507 SC8: observation read and write failures do not block the stop order', async (t) => {
+  for (const mode of ['bad-json', 'write-failure']) {
+    await t.test(mode, async (subtest) => {
+      const { stateDir, profile, orders, log } = setup(subtest);
+      profile.policies[REPO].guard = { stopAfter: 1 };
+      let head = HEAD;
+      const client = fixtureClient({ listed: [row(7)], get: () => pull(7, {
+        head, checks: [check('unit', 'FAILURE')],
+      }) });
+      const tick = (minute) => runSteward({ command: 'tick', client, profile,
+        now: () => at(minute), log: (line) => log.push(line) });
+      await tick(0);
+      const file = path.join(stateDir, 'guard', `${storageKey(PR)}.json`);
+      if (mode === 'bad-json') {
+        fs.writeFileSync(file, '{broken\n');
+      } else {
+        const rename = fs.renameSync;
+        subtest.mock.method(fs, 'renameSync', (source, destination) => {
+          if (destination === file) throw new Error('fixture observation write failure');
+          return rename(source, destination);
+        });
+      }
+      const previous = fs.readFileSync(file, 'utf8');
+      head = NEXT;
+      await tick(1);
+      await tick(2);
+      assert.equal(orders('stop_and_notify').length, 1);
+      assert.equal(readPr(stateDir, PR).halted, true);
+      assert.ok(log.some((line) => line.includes(`${PR} 度量观察失败：`)));
+      assert.equal(fs.readFileSync(file, 'utf8'), previous);
+    });
+  }
+});
+
 test('507 SC5: every archive receipt is terminal and a stale ack cannot clear a replacement', async (t) => {
   for (const result of ['archived', 'skipped', 'gone', 'failed']) {
     const { stateDir, profile, orders, cli } = setup(t);
