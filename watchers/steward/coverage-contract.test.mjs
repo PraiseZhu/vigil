@@ -386,6 +386,86 @@ test('507 SC1/SC2: legacy halted is honored, resume starts at zero, and the per-
   }
 });
 
+test('509 SC1/SC2/SC4: one failed rename does not duplicate or prematurely mark a stop', async (t) => {
+  for (const mode of ['new heads', 'same head', 'order write']) {
+    await t.test(mode, async (subtest) => {
+      const { stateDir, profile, orders, log } = setup(subtest);
+      profile.policies[REPO].guard = { stopAfter: 1 };
+      let head = HEAD;
+      const client = fixtureClient({ listed: [row(7)], get: () => pull(7, {
+        head, checks: [check('unit', 'FAILURE')],
+      }) });
+      const tick = (minute) => runSteward({ command: 'tick', client, profile,
+        now: () => at(minute), log: (line) => log.push(line) });
+      await tick(0);
+
+      const stateFile = path.join(stateDir, 'prs', `${storageKey(PR)}.json`);
+      const orderDir = path.join(stateDir, 'outbox', 'orders');
+      const rename = fs.renameSync;
+      let failed = false;
+      subtest.mock.method(fs, 'renameSync', (source, destination) => {
+        const matches = mode === 'order write' ? path.dirname(destination) === orderDir : destination === stateFile;
+        if (!failed && matches) {
+          const record = JSON.parse(fs.readFileSync(source, 'utf8'));
+          if (mode === 'order write' ? record.type === 'stop_and_notify' : record.halted === true) {
+            failed = true;
+            throw new Error('fixture stop write failure');
+          }
+        }
+        return rename(source, destination);
+      });
+
+      head = NEXT;
+      await tick(1);
+      assert.equal(failed, true);
+      assert.equal(readPr(stateDir, PR).halted, false);
+      const initialOrders = orders('stop_and_notify');
+      assert.equal(initialOrders.length, mode === 'order write' ? 0 : 1);
+      assert.ok(log.some((line) => line.includes('fixture stop write failure')));
+
+      if (mode === 'new heads') head = 'c'.repeat(40);
+      await tick(2);
+      assert.equal(readPr(stateDir, PR).halted, true);
+      if (mode === 'new heads') head = 'd'.repeat(40);
+      await tick(3);
+      const finalOrders = orders('stop_and_notify');
+      assert.equal(finalOrders.length, 1);
+      assert.equal(finalOrders[0].head, NEXT);
+      if (initialOrders.length) assert.deepEqual(finalOrders, initialOrders);
+      assert.equal(readPr(stateDir, PR).halted, true);
+    });
+  }
+});
+
+test('509 SC3: the eleventh repair push stops once per cycle even at the same head', async (t) => {
+  const { stateDir, profile, orders, cli } = setup(t);
+  let head = HEAD;
+  let minute = 0;
+  const client = fixtureClient({ listed: [row(7)], get: () => pull(7, {
+    head, checks: [check('unit', 'FAILURE')],
+  }) });
+  const tick = () => runSteward({ command: 'tick', client, profile, now: () => at(minute++), log: () => {} });
+  await tick();
+
+  for (const previousStops of [0, 1]) {
+    for (let count = 1; count <= 11; count += 1) {
+      head = count.toString(16).padStart(40, '0');
+      await tick();
+      assert.equal(orders('stop_and_notify').length, previousStops + Number(count === 11));
+      assert.equal(readPr(stateDir, PR).halted, count === 11);
+    }
+    if (!previousStops) {
+      const resume = cli('steward-resume', '--pr', PR);
+      assert.equal(resume.status, 0, resume.stderr);
+      assert.equal(JSON.parse(resume.stdout).resumed, true);
+      assert.equal(readPr(stateDir, PR).halted, false);
+    }
+  }
+  const stops = orders('stop_and_notify');
+  assert.ok(stops.every((order) => order.head === head));
+  assert.notEqual(stops[0].id, stops[1].id);
+});
+
 test('507 SC2: retired orders are inert while legacy stop still accepts a receipt', async (t) => {
   const { stateDir, cli, orders } = setup(t);
   writePr(stateDir, PR, { ...recorded, halted: true });

@@ -1,9 +1,9 @@
 import path from 'node:path';
 import { actorKey } from '../discover.mjs';
-import { decideStop } from '../guard-rules.mjs';
+import { decideStop, stopCycle } from '../guard-rules.mjs';
 import { readFollower } from '../followers.mjs';
 import { repairPushes } from '../metrics.mjs';
-import { makeOrder, writeOrder } from '../outbox.mjs';
+import { makeOrder, readOrder, writeOrder } from '../outbox.mjs';
 import { readRounds } from '../round-log.mjs';
 import { atomicJson, prKey, readJson, readPr, storageKey, withPrLock, writePr } from '../state.mjs';
 
@@ -93,12 +93,22 @@ export async function guard({ profile, facts, dryRun, log = console.error, now =
         } catch (error) {
           log(`守门：${fact.pr} 度量观察失败：${error.message}`);
         }
-        if (state.halted || fact.classification !== '要修') return;
+        if (state.halted) return;
+        const { cycle, pushes } = stopCycle(rounds);
+        const heads = new Set(pushes.map(({ after_head }) => after_head));
+        const existingStop = [...heads].some((head) => {
+          const { id } = makeOrder({ type: 'stop_and_notify', pr: fact.pr, head, dedupeKey: cycle, reason: '', created_at: at });
+          return readOrder(directory, id)?.id === id;
+        });
+        if (existingStop) {
+          writePr(directory, fact.pr, { ...state, halted: true });
+          return;
+        }
         const stopAfter = profile.policies?.[fact.repo.toLowerCase()]?.guard?.stopAfter ?? profile.guard?.stopAfter;
-        const stop = decideStop({ state, stopAfter, rounds });
+        const stop = decideStop({ state, stopAfter, pushes });
         if (!stop) return;
         const follower = readFollower(directory, fact.pr);
-        const order = makeOrder({ type: 'stop_and_notify', pr: fact.pr, head: fact.head, dedupeKey: stop.cycle,
+        const order = makeOrder({ type: 'stop_and_notify', pr: fact.pr, head: fact.head, dedupeKey: cycle,
           reason: `已修复推送 ${stop.count} 次，仍要修`, created_at: at, payload: {
             push_id: stop.pushId, target: follower ? {
               device: follower.device ?? null, session: follower.session ?? null,
