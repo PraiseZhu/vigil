@@ -1,4 +1,4 @@
-const RANK = { none: 0, single: 1, full: 2 };
+export const REVIEW_TIER_RANK = Object.freeze({ none: 0, single: 1, full: 2 });
 const OVERRIDES = new Map([
   ['审查:免审', 'none'],
   ['审查:单审', 'single'],
@@ -29,7 +29,7 @@ export function classifyReviewTier({ files, events = [], policy }) {
     if (single) return { file, tier: 'single', rule: `single: ${single.glob}` };
     if (none) return { file, tier: 'none', rule: `none: ${none.glob}` };
     return { file, tier: 'full', rule: '未命中免审或单审规则' };
-  }).sort((left, right) => RANK[right.tier] - RANK[left.tier]);
+  }).sort((left, right) => REVIEW_TIER_RANK[right.tier] - REVIEW_TIER_RANK[left.tier]);
   const active = new Map();
   for (const event of [...events].sort((left, right) => left.id - right.id)) {
     const label = event.label?.name;

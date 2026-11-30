@@ -26,6 +26,7 @@ function scenario(t) {
   const profile = loadProfile({ file });
   const records = new Map();
   const writes = [];
+  const updates = [];
   const logs = [];
   const checks = [];
   const failures = new Map();
@@ -55,10 +56,15 @@ function scenario(t) {
     checks.push(created);
     return created;
   };
+  client.updateLocalReviewCheck = async (repo, id, body) => {
+    assert.equal(repo, REPO);
+    updates.push({ id, body });
+    return Object.assign(checks.find((check) => check.id === id), body);
+  };
   const tick = (options = {}) => runSteward({
     command: 'tick', profile, client, log: (line) => logs.push(line), ...options,
   });
-  return { add, tick, checks, writes, logs, client, failures, profile };
+  return { add, tick, checks, writes, updates, logs, client, failures, profile };
 }
 
 test('SC3: tick writes exact check payloads for both docs-only and draft PRs in a pilot repo', async (t) => {
@@ -140,6 +146,52 @@ test('file truncation and concurrent head changes never publish an exemption', a
   await tick();
   assert.ok(logs.some((line) => line.includes('读取期间变化')));
   assert.deepEqual(writes, []);
+});
+
+test('shared head takes the highest tier once, independent of PR order', async (t) => {
+  const { add, tick, writes } = scenario(t);
+  add(1, ['bin/task.mjs']);
+  add(2, ['README.md']);
+  await tick();
+  await tick();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0]?.external_id, 'tier=full');
+  assert.equal(writes[0]?.status, 'queued');
+});
+
+test('a failed upgrade invalidates the previous success and retries normal publication', async (t) => {
+  const { add, tick, checks, updates, logs, failures } = scenario(t);
+  const pr = add(1, ['README.md']);
+  await tick();
+  const previous = checks[0];
+  assert.equal(previous.conclusion, 'success');
+  pr.events.push({ id: 1, event: 'labeled', label: { name: '审查:单审+e2e' }, actor: USER });
+  failures.set(HEAD, 500);
+  await tick();
+  assert.equal(updates.length, 1);
+  assert.equal(previous.conclusion, 'action_required');
+  assert.equal(previous.external_id, 'tier=full');
+  assert.ok(logs.some((line) => line.includes('HTTP 500') && line.includes('已撤销旧成功检查')));
+  failures.clear();
+  await tick();
+  assert.equal(checks.length, 2);
+  assert.equal(checks.at(-1).status, 'queued');
+  assert.equal(checks.at(-1).external_id, 'tier=full');
+});
+
+test('an upgrade whose create and invalidation both fail logs the stale-success risk', async (t) => {
+  const { add, tick, checks, client, logs, failures } = scenario(t);
+  const pr = add(1, ['README.md']);
+  await tick();
+  pr.events.push({ id: 1, event: 'labeled', label: { name: '审查:单审+e2e' }, actor: USER });
+  failures.set(HEAD, 403);
+  client.updateLocalReviewCheck = async () => { throw new Error('updateLocalReviewCheck (HTTP 403)'); };
+  await tick();
+  assert.equal(checks[0].conclusion, 'success');
+  assert.ok(logs.some((line) => line.includes('未能撤销旧成功检查') && line.includes('HTTP 403')));
+  failures.clear();
+  await tick();
+  assert.equal(checks.at(-1).status, 'queued');
 });
 
 test('renaming a full-tier file into documentation still requires full review', async (t) => {

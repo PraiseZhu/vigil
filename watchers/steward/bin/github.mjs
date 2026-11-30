@@ -208,6 +208,10 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
       return api('createLocalReviewCheck', `${repoPath(repo)}/check-runs`,
         { repo, verb: 'POST', body, requireApp: true });
     },
+    updateLocalReviewCheck(repo, id, body) {
+      return api('updateLocalReviewCheck', `${repoPath(repo)}/check-runs/${positive(id)}`,
+        { repo, verb: 'PATCH', body, requireApp: true });
+    },
     async getBaseChecks(repo, branch) {
       const [, owner, name] = repoPath(repo).split('/');
       const data = await api('getBaseChecks', 'graphql', { repo, verb: 'POST', body: {
