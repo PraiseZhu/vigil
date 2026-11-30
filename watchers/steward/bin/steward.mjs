@@ -8,6 +8,7 @@ import { appendRound } from './round-log.mjs';
 import { chores } from './stages/chores.mjs';
 import { coverage } from './stages/coverage.mjs';
 import { guard } from './stages/guard.mjs';
+import { reviewCheck } from './stages/review-check.mjs';
 import { readPr, withPrLock, writePr } from './state.mjs';
 
 function observe(directory, facts, observedAt) {
@@ -56,6 +57,7 @@ export async function runSteward({ command, dryRun = false, profile, client, log
   let plannedOrders;
   if (command === 'tick') {
     const context = { profile, client, facts, dryRun, log, now };
+    await reviewCheck(context);
     await chores(context);
     plannedOrders = await coverage(context);
     await guard(context);

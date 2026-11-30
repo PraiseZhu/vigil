@@ -10,7 +10,7 @@ const DEPLOY = fileURLToPath(new URL('./deploy.mjs', import.meta.url));
 const FIXTURE = fileURLToPath(new URL('./fixtures/script/fake-gh.sh', import.meta.url));
 const REPO = 'example-org/example-repo';
 
-function setup(t, { login, followerLogin = 'ExampleUser', stateIsFile = false, github } = {}) {
+function setup(t, { login, followerLogin = 'ExampleUser', stateIsFile = false, github, reviewTiers } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vigil-steward-deploy-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const fakeGh = path.join(directory, 'gh');
@@ -21,7 +21,7 @@ function setup(t, { login, followerLogin = 'ExampleUser', stateIsFile = false, g
   if (stateIsFile) fs.writeFileSync(state, '');
   fs.writeFileSync(profile, JSON.stringify({
     authors: ['ExampleUser'], repos: [REPO], stateDir: 'state', github,
-    policies: { [REPO]: { chores: { followerLogin } } },
+    policies: { [REPO]: { chores: { followerLogin }, reviewTiers } },
   }));
   const env = {
     HOME: directory, PATH: [directory, process.env.PATH].join(path.delimiter), STEWARD_PROFILE: profile,
@@ -33,6 +33,19 @@ function setup(t, { login, followerLogin = 'ExampleUser', stateIsFile = false, g
       cwd: directory, env, encoding: 'utf8', timeout: 10000,
     }),
   };
+}
+
+for (const [label, none, message] of [
+  ['non-string element', [1], /字符串列表/],
+  ['invalid glob', ['docs/[broken.md'], /无效 glob/],
+]) {
+  test(`SC7: --check reports the repository and field for a ${label}`, (t) => {
+    const { run } = setup(t, { login: 'ExampleUser', reviewTiers: { none, single: [] } });
+    const result = run('--check');
+    assert.equal(result.status, 1);
+    assert.ok(result.stderr.includes(`policies.${REPO}.reviewTiers.none`));
+    assert.match(result.stderr, message);
+  });
 }
 
 test('SC6: gh login unavailable fails with the missing check', (t) => {
