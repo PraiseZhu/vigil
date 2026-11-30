@@ -1,8 +1,9 @@
 import path from 'node:path';
 import { actorKey } from '../discover.mjs';
-import { decideGuard, repairPushes } from '../guard-rules.mjs';
+import { decideStop } from '../guard-rules.mjs';
 import { readFollower } from '../followers.mjs';
-import { makeOrder, readOrders, readReceipt, writeOrder } from '../outbox.mjs';
+import { repairPushes } from '../metrics.mjs';
+import { makeOrder, writeOrder } from '../outbox.mjs';
 import { readRounds } from '../round-log.mjs';
 import { atomicJson, prKey, readJson, readPr, storageKey, withPrLock, writePr } from '../state.mjs';
 
@@ -70,52 +71,43 @@ function observe(previous, fact, state, rounds, at, log) {
     issued: previous?.issued ?? [] };
 }
 
-async function applyGuard(profile, fact, at, log) {
-  const directory = profile.stateDir;
-  const state = readPr(directory, fact.pr);
-  if (!state || state.head !== fact.head || state.classification !== fact.classification) return;
-  const file = guardFile(directory, fact.pr);
-  const previous = readJson(file);
-  const rounds = readRounds(directory, fact.pr);
-  const config = profile.policies?.[fact.repo?.toLowerCase()]?.guard ?? profile.guard;
-  const record = observe(previous, fact, state, rounds, at, log);
-  if (JSON.stringify(record) !== JSON.stringify(previous)) atomicJson(file, record);
-  if (state.halted || fact.classification !== '要修') return;
-  const orders = readOrders(directory).filter(({ pr }) => pr === fact.pr);
-  const receipts = Object.fromEntries(orders.map(({ id }) => [id, readReceipt(directory, id)]));
-  const byId = new Map([...record.issued, ...orders].map((order) => [order.id, order]));
-  const action = decideGuard({ rounds, pushes: repairPushes(rounds, record.observations),
-    orders: [...byId.values()], receipts, state,
-    config });
-  if (!action) return;
-
-  const follower = readFollower(directory, fact.pr);
-  const order = makeOrder({
-    type: action.type, pr: fact.pr, head: fact.head, reason: action.reason, created_at: at,
-    dedupeKey: action.type === 'stop_and_notify' ? action.cycle : action.type,
-    payload: { push_id: action.pushId, target: follower ? {
-      device: follower.device ?? null, session: follower.session ?? null,
-      kind: follower.kind, takeover: follower.takeover === true,
-    } : null },
-  });
-  const written = await writeOrder(directory, order);
-  if (!record.issued.some(({ id }) => id === written.id)) {
-    const { id, type, created_at, payload } = written;
-    record.issued.push({ id, type, pr: fact.pr, created_at, payload: { push_id: payload.push_id } });
-    atomicJson(file, record);
-  }
-  if (action.type === 'stop_and_notify') writePr(directory, fact.pr, { ...state, halted: true });
-}
-
 export async function guard({ profile, facts, dryRun, log = console.error, now = () => new Date() }) {
   if (dryRun) {
     log(facts.some(({ classification }) => classification === '要修') ? '守门：预览' : '守门：未启用');
     return;
   }
+  const directory = profile.stateDir;
   for (const fact of facts) {
     if (['未知', '不管'].includes(fact.classification)) continue;
     try {
-      await withPrLock(profile.stateDir, fact.pr, () => applyGuard(profile, fact, now().toISOString(), log));
+      await withPrLock(directory, fact.pr, async () => {
+        const state = readPr(directory, fact.pr);
+        if (!state || state.head !== fact.head || state.classification !== fact.classification) return;
+        const at = now().toISOString();
+        const rounds = readRounds(directory, fact.pr);
+        try {
+          const file = guardFile(directory, fact.pr);
+          const previous = readJson(file);
+          const record = observe(previous, fact, state, rounds, at, log);
+          if (JSON.stringify(record) !== JSON.stringify(previous)) atomicJson(file, record);
+        } catch (error) {
+          log(`守门：${fact.pr} 度量观察失败：${error.message}`);
+        }
+        if (state.halted || fact.classification !== '要修') return;
+        const stopAfter = profile.policies?.[fact.repo.toLowerCase()]?.guard?.stopAfter ?? profile.guard?.stopAfter;
+        const stop = decideStop({ state, stopAfter, rounds });
+        if (!stop) return;
+        const follower = readFollower(directory, fact.pr);
+        const order = makeOrder({ type: 'stop_and_notify', pr: fact.pr, head: fact.head, dedupeKey: stop.cycle,
+          reason: `已修复推送 ${stop.count} 次，仍要修`, created_at: at, payload: {
+            push_id: stop.pushId, target: follower ? {
+              device: follower.device ?? null, session: follower.session ?? null,
+              kind: follower.kind, takeover: follower.takeover === true,
+            } : null,
+          } });
+        await writeOrder(directory, order);
+        writePr(directory, fact.pr, { ...state, halted: true });
+      });
     } catch (error) {
       log(`守门：${fact.pr} 处理失败：${error.message}`);
     }

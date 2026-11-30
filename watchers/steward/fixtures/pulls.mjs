@@ -50,6 +50,7 @@ export function fixtureClient({ listed = [row(1)], searched = [], get = (repo, n
     calls,
     listOpenPulls: record('listOpenPulls', () => listed),
     searchOpenPulls: record('searchOpenPulls', (author) => author.startsWith('app/') ? [] : searched),
+    searchOpenPullsByOwner: record('searchOpenPullsByOwner', () => []),
     getPull: record('getPull', get),
     getPullState: record('getPullState', getState),
     getBaseChecks: record('getBaseChecks', getBase),

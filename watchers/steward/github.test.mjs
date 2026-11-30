@@ -60,6 +60,50 @@ test('GitHub errors and truncated search are observable without leaking raw diag
   await assert.rejects(client.getPull(REPO, 1), { message: 'getPull: GitHub GraphQL response incomplete' });
 });
 
+test('507 SC3/SC4: owner search uses complete pages, scoped robots and canonical dedupe', async () => {
+  const queries = [];
+  const bot = { login: 'example-dependency[bot]', type: 'Bot' };
+  const row = (id, repo, user, draft = false) => ({ id, number: id, state: 'open', draft, user,
+    repository_url: `https://api.github.com/repos/${repo}` });
+  const found = [
+    row(1, 'example-owner/new-repo', bot), row(2, REPO, bot), row(3, 'unscoped-org/example-repo', bot),
+    row(4, 'example-owner/new-repo', { login: 'OtherUser', type: 'User' }),
+    row(5, 'unscoped-org/example-repo', USER), row(6, 'example-owner/new-repo', bot, true),
+    row(7, 'example-owner/excluded', bot),
+  ];
+  const client = createGithubClient({ mode: 'gh' }, { env: {}, run: (_binary, args) => {
+    const endpoint = args[1];
+    if (!endpoint.startsWith('search/')) return ok([endpoint.startsWith(`repos/${REPO}/`)
+      ? [found[1]] : [found[2], found[4]]]);
+    const query = new URLSearchParams(endpoint.split('?')[1]).get('q');
+    queries.push(query);
+    assert.deepEqual(args.slice(6), ['--paginate', '--slurp']);
+    if (query === 'is:pr is:open user:example-missing') return ok([{ incomplete_results: false, total_count: 1, items: [] }]);
+    if (query === 'is:pr is:open user:example-error') return { status: 1, stderr: '(HTTP 429)' };
+    return ok([found.slice(0, 3), found.slice(3)].map((items) => ({
+      incomplete_results: false, total_count: found.length, items,
+    })));
+  } });
+  client.getPull = async (_repo, number) => pull(number, { author: found[number - 1].user });
+  client.listBranchRules = async () => [];
+  const result = await runSteward({ command: 'scan', client, profile: {
+    authors: ['ExampleUser'], repos: [REPO, 'unscoped-org/example-repo'],
+    excludeRepos: ['example-owner/excluded'], owners: ['example-owner', 'example-missing', 'example-error'],
+    botScopes: ['Example-Owner/*', 'EXAMPLE-ORG/EXAMPLE-REPO'], policies: {},
+  } });
+  assert.deepEqual(queries, ['is:pr is:open user:example-owner', 'is:pr is:open user:example-missing', 'is:pr is:open user:example-error']);
+  assert.deepEqual(result.discoveryErrors, [
+    { scope: 'owner:example-missing', reason: 'searchOpenPullsByOwner: incomplete search' },
+    { scope: 'owner:example-error', reason: 'searchOpenPullsByOwner: GitHub request failed (HTTP 429)' },
+  ]);
+  assert.deepEqual(result.prs.sort((left, right) => left.number - right.number)
+    .map(({ number, source, reasons }) => [number, source, reasons.map(({ code }) => code)]), [
+    [1, 'search', []], [2, 'explicit', []], [3, 'explicit', ['author_not_listed']],
+    [4, 'search', ['author_not_listed']], [5, 'explicit', []],
+    [6, 'search', ['draft']], [7, 'search', ['excluded_repo']],
+  ]);
+});
+
 test('503 SC10: dependency state is a REST GET and base checks are a branch-tip GraphQL query', async () => {
   const tip = { oid: 'a'.repeat(40), statusCheckRollup: null };
   const client = createGithubClient({ mode: 'gh' }, {

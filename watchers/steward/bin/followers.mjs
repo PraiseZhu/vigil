@@ -34,6 +34,13 @@ export function clearFollower(directory, pr) {
   fs.rmSync(followerFile(directory, pr), { force: true });
 }
 
+export function clearMatchingFollower(directory, pr, target) {
+  const current = readFollower(directory, pr);
+  if (current && target && ['device', 'session', 'kind'].every((field) => current[field] === target[field])) {
+    clearFollower(directory, pr);
+  }
+}
+
 export async function withFollowerLock(directory, pr, callback) {
   return withLock(path.join(directory, 'followers', 'locks'), prKey(pr), callback);
 }

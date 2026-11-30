@@ -10,9 +10,11 @@ import { loadProfile } from './bin/profile.mjs';
 import { coverage } from './bin/stages/coverage.mjs';
 import { applyAck } from './bin/steward-ack.mjs';
 import { lookupOwner } from './bin/steward-owner.mjs';
-import { runSteward } from './bin/steward.mjs';
-import { withPrLock, writePr } from './bin/state.mjs';
-import { BASE, check, connection, fixtureClient, pull, row } from './fixtures/pulls.mjs';
+import { main, runSteward } from './bin/steward.mjs';
+import { atomicJson, readPr, storageKey, withPrLock, writePr } from './bin/state.mjs';
+import { readRounds } from './bin/round-log.mjs';
+import { calculateMetrics, readMetrics } from './bin/metrics.mjs';
+import { BASE, check, connection, fixtureClient, pull, row, thread } from './fixtures/pulls.mjs';
 
 const REPO = 'example-org/example-repo';
 const PR = `${REPO}#7`;
@@ -222,14 +224,9 @@ test('503 SC9: profile validates three positive minute settings and stage uses t
       assert.throws(() => loadProfile({ file }), new RegExp(`coverage\\.${field}`));
     }
   }
-  config.policies[REPO].guard = { ignoreChecks: ['['] };
   config.policies[REPO].coverage = { nudgeMinutes: 3, notifyMinutes: 6, waitNudgeMinutes: 9 };
   fs.writeFileSync(file, JSON.stringify(config));
-  assert.throws(() => loadProfile({ file }), /guard\.ignoreChecks/);
-  config.policies[REPO].guard.ignoreChecks = ['^review-pr'];
-  fs.writeFileSync(file, JSON.stringify(config));
   Object.assign(profile, loadProfile({ file }));
-  assert.equal(profile.policies[REPO].guard.ignoreChecks[0].test('review-pr (integration)'), true);
   writeFollower(stateDir, PR, { ...original, status: 'online' });
   await tick(0, fact(7, { waitReasons: ['dependency'] }));
   await tick(8, fact(7, { waitReasons: ['dependency'] }));
@@ -262,8 +259,8 @@ for (const type of ['check_follower', 'nudge']) {
 }
 
 for (const terminal of ['MERGED', 'CLOSED']) {
-  test(`SC7: runSteward confirms ${terminal} before removing ownership and pending orders`, async (t) => {
-    const { stateDir, profile, orders, addOrder } = setup(t);
+  test(`507 SC5: runSteward confirms ${terminal} before cleaning orders and follower registration`, async (t) => {
+    const { stateDir, profile, orders, addOrder, ack } = setup(t);
     const unassigned = `${REPO}#8`;
     writePr(stateDir, unassigned, recorded);
     writePr(stateDir, PR, recorded);
@@ -285,6 +282,7 @@ for (const terminal of ['MERGED', 'CLOSED']) {
     };
     const tick = () => runSteward({ command: 'tick', profile, client, now: () => at(0), log: () => {} });
     assert.equal((await tick()).discoveryErrors.length, 1);
+    assert.deepEqual(calls.sort((left, right) => left[1] - right[1]), [[REPO, 7], [REPO, 8]]);
     assert.equal(lookupOwner({ stateDir, pr: PR }).managed, true);
     listFailed = false;
     await tick();
@@ -293,7 +291,19 @@ for (const terminal of ['MERGED', 'CLOSED']) {
     status = terminal;
     await tick();
     assert.ok(calls.some(([repo, number]) => repo === REPO && number === 8));
-    assert.deepEqual(orders(), []);
+    if (terminal === 'MERGED') {
+      const [archive] = orders('archive_follower');
+      assert.deepEqual(orders(), [archive]);
+      assert.deepEqual(archive.payload.target, { device: original.device, session: original.session, kind: original.kind });
+      assert.ok(readFollower(stateDir, PR));
+      await tick();
+      assert.deepEqual(orders(), [archive]);
+      await ack(archive, 'archived', 1);
+      await tick();
+      assert.deepEqual(orders(), [archive]);
+    } else {
+      assert.deepEqual(orders(), []);
+    }
     assert.deepEqual(lookupOwner({ stateDir, pr: PR }),
       { managed: false, state: '不管', follower: null, pending_orders: 0 });
     assert.equal(lookupOwner({ stateDir, pr: unassigned }).managed, false);
@@ -305,6 +315,254 @@ test('coverage reports a locked middle PR and still handles both neighbors', asy
   await withPrLock(stateDir, `${REPO}#8`, () => tick(0, fact(), fact(8), fact(9)));
   assert.deepEqual(orders('ensure_follower').map(({ pr }) => pr).sort(), [PR, `${REPO}#9`]);
   assert.ok(log.some((line) => line.includes(`${REPO}#8`) && line.includes('state locked')));
+});
+
+test('507 SC1: only the eleventh repair push stops; repeated CI, review and regressions do not swap', async (t) => {
+  for (const reason of ['ci', 'review', 'red-after-green']) {
+    const { stateDir, profile, orders } = setup(t);
+    profile.policies[REPO].trustedReviewers = ['app/example-reviewer'];
+    let head = HEAD;
+    let minute = 0;
+    const client = fixtureClient({ listed: [row(7)], get: () => {
+      const discussion = thread('P2: 仍未修好', { outdated: false });
+      const first = discussion.comments.nodes[0];
+      const confirmed = { ...discussion, comments: connection([first, { ...first,
+        id: `reply-${minute}`, databaseId: 2, createdAt: at(minute).toISOString() }]) };
+      return pull(7, {
+        head, ...(reason === 'red-after-green' ? { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' } : {}),
+        checks: reason === 'ci' ? [check('unit', 'FAILURE')] : reason === 'red-after-green'
+          ? [check('unit', minute % 2 ? 'FAILURE' : 'SUCCESS'), check('build', 'FAILURE')] : [],
+        threads: reason === 'review' ? [confirmed] : [],
+      });
+    } });
+    const tick = () => runSteward({ command: 'tick', client, profile, now: () => at(minute), log: () => {} });
+    for (minute = 0; minute <= 11; minute += 1) {
+      if (minute) head = minute.toString(16).padStart(40, '0');
+      const { prs } = await tick();
+      assert.equal(prs[0].classification, '要修', reason);
+      assert.ok(orders('ensure_follower').some((order) => order.head === head), reason);
+      assert.equal(orders('stop_and_notify').length, minute === 11 ? 1 : 0, reason);
+      assert.equal(readPr(stateDir, PR).halted, minute === 11, reason);
+    }
+    await tick();
+    await tick();
+    assert.equal(readRounds(stateDir, PR).filter(({ type }) => type === 'push').length, 11, reason);
+    assert.deepEqual(readOrders(stateDir, { includeRetired: true }).map(({ type }) => type).sort(),
+      [...Array(12).fill('ensure_follower'), 'stop_and_notify'], reason);
+  }
+});
+
+test('507 SC1/SC2: legacy halted is honored, resume starts at zero, and the per-repo override stops at four', async (t) => {
+  const { stateDir, profile, orders, cli } = setup(t);
+  profile.policies[REPO].guard = { stopAfter: 4 };
+  let head = HEAD;
+  const client = fixtureClient({ listed: [row(7)], get: () => pull(7, { head, checks: [check('unit', 'FAILURE')] }) });
+  let minute = 0;
+  const tick = () => runSteward({ command: 'tick', client, profile, now: () => at(minute++), log: () => {} });
+  writePr(stateDir, PR, { ...recorded, halted: true });
+  for (const number of [1, 2, 3, 4, 5]) {
+    head = number.toString(16).padStart(40, '0');
+    await tick();
+  }
+  assert.equal(readPr(stateDir, PR).halted, true);
+  assert.deepEqual(orders(), []);
+  const resume = cli('steward-resume', '--pr', PR);
+  assert.equal(resume.status, 0, resume.stderr);
+  assert.equal(JSON.parse(resume.stdout).resumed, true);
+  await tick();
+  assert.equal(orders('ensure_follower').length, 1);
+  for (const number of [6, 7, 8, 9]) {
+    head = number.toString(16).padStart(40, '0');
+    await tick();
+    assert.equal(orders('stop_and_notify').length, number === 9 ? 1 : 0);
+    assert.equal(readPr(stateDir, PR).halted, number === 9);
+  }
+  const secondResume = cli('steward-resume', '--pr', PR);
+  assert.equal(secondResume.status, 0, secondResume.stderr);
+  for (const number of [10, 11, 12, 13]) {
+    head = number.toString(16).padStart(40, '0');
+    await tick();
+    assert.equal(orders('stop_and_notify').length, number === 13 ? 2 : 1);
+  }
+});
+
+test('507 SC2: retired orders are inert while legacy stop still accepts a receipt', async (t) => {
+  const { stateDir, cli, orders } = setup(t);
+  writePr(stateDir, PR, { ...recorded, halted: true });
+  writeFollower(stateDir, PR, original);
+  for (const [type, result] of [['checkpoint', 'delivered'], ['swap', 'created']]) {
+    const id = storageKey(type);
+    atomicJson(path.join(stateDir, 'outbox', 'orders', `${id}.json`), {
+      id, pr: PR, head: HEAD, type, reason: 'legacy fixture', attempts: 0, delivered: false,
+      created_at: at(0).toISOString(), payload: {},
+    });
+    const before = fs.readdirSync(stateDir, { recursive: true }).sort().filter((file) => file.endsWith('.json'))
+      .map((file) => [file, fs.readFileSync(path.join(stateDir, file), 'utf8')]);
+    const ack = cli('steward-ack', '--order', id, '--result', result, '--device', 'OtherDevice', '--session', 'other-session');
+    assert.equal(ack.status, 2);
+    assert.match(ack.stderr, /order not found/);
+    assert.deepEqual(fs.readdirSync(stateDir, { recursive: true }).sort().filter((file) => file.endsWith('.json'))
+      .map((file) => [file, fs.readFileSync(path.join(stateDir, file), 'utf8')]), before);
+  }
+  assert.deepEqual(orders(), []);
+  const id = storageKey('legacy-stop');
+  atomicJson(path.join(stateDir, 'outbox', 'orders', `${id}.json`), {
+    id, pr: PR, head: HEAD, type: 'stop_and_notify', reason: 'legacy fixture', attempts: 0, delivered: false,
+    created_at: at(0).toISOString(), payload: {},
+  });
+  const stop = cli('steward-ack', '--order', id, '--result', 'delivered');
+  assert.equal(stop.status, 0, stop.stderr);
+  assert.equal(readReceipt(stateDir, id).result, 'delivered');
+  assert.equal(readPr(stateDir, PR).halted, true);
+  assert.equal(readFollower(stateDir, PR).session, original.session);
+});
+
+test('507 SC3/SC5/SC7: partial discovery still closes confirmed PRs and previews without writes', async (t) => {
+  const { stateDir, profile, orders, log } = setup(t);
+  const failingRepo = 'unavailable-org/example-repo';
+  profile.repos.push(failingRepo);
+  const pr = (number) => `${REPO}#${number}`;
+  for (const number of [7, 8, 9, 10, 11, 12, 13]) writePr(stateDir, pr(number), recorded);
+  for (const number of [7, 8, 9, 10]) writeFollower(stateDir, pr(number), original);
+  writeFollower(stateDir, pr(11), { ...original, device: null });
+  writeFollower(stateDir, pr(12), { ...original, session: '' });
+  const probes = [];
+  const client = fixtureClient({ get: (repo, number) => {
+    probes.push([repo, number]);
+    if (number === 10) throw new Error('pull unavailable');
+    return pull(number, { state: { 8: 'CLOSED', 9: 'OPEN' }[number] ?? 'MERGED' });
+  } });
+  client.listOpenPulls = async (repo) => {
+    if (repo === failingRepo) throw new Error('GitHub request failed (HTTP 403)');
+    return [];
+  };
+  const errors = [{ scope: failingRepo, reason: 'GitHub request failed (HTTP 403)' }];
+  const tick = (minute) => runSteward({ command: 'tick', client, profile,
+    now: () => at(minute), log: (line) => log.push(line) });
+  const file = path.join(stateDir, '..', 'profile.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...config, repos: profile.repos }));
+  const beforeFiles = fs.readdirSync(stateDir, { recursive: true }).sort();
+  const output = [];
+  assert.equal(await main(['tick', '--dry-run'], { client, env: { STEWARD_PROFILE: file },
+    log: () => {}, output: (line) => output.push(JSON.parse(line)) }), 0);
+  assert.deepEqual(output[0].discoveryErrors, errors);
+  assert.deepEqual(output[0].plannedOrders.map(({ type, pr }) => [type, pr]), [['archive_follower', PR]]);
+  assert.deepEqual(fs.readdirSync(stateDir, { recursive: true }).sort(), beforeFiles);
+  assert.deepEqual(orders(), []);
+
+  const followers = [9, 10].map((number) => readFollower(stateDir, pr(number)));
+  probes.length = 0;
+  const result = await tick(1);
+  assert.deepEqual(result.discoveryErrors, errors);
+  assert.deepEqual(probes.sort((left, right) => left[1] - right[1]),
+    [7, 8, 9, 10, 11, 12, 13].map((number) => [REPO, number]));
+  const [archive] = orders();
+  assert.deepEqual([archive.type, archive.pr], ['archive_follower', PR]);
+  assert.ok(readFollower(stateDir, PR));
+  assert.equal(readFollower(stateDir, pr(8)), null);
+  assert.equal(readPr(stateDir, pr(8)).classification, '不管');
+  assert.deepEqual([9, 10].map((number) => readFollower(stateDir, pr(number))), followers);
+  assert.deepEqual([9, 10].map((number) => readPr(stateDir, pr(number)).classification), ['要修', '要修']);
+  assert.equal(readFollower(stateDir, pr(11)), null);
+  assert.equal(readFollower(stateDir, pr(12)), null);
+  await markDelivered(stateDir, archive.id);
+  await tick(31);
+  assert.deepEqual(orders().map(({ id }) => id), [archive.id]);
+  assert.ok(readFollower(stateDir, PR));
+  assert.ok(log.some((line) => line.includes('archive_follower 超时未回执')));
+});
+
+test('507 SC8: metrics retain delayed check results, reviewer confirmation and reopened threads', async (t) => {
+  const { stateDir, profile } = setup(t);
+  profile.policies[REPO].trustedReviewers = ['app/example-reviewer'];
+  const originalThread = thread('P2: still needs repair', { outdated: false });
+  const ownReview = originalThread.comments.nodes[0];
+  const confirmed = { ...originalThread, comments: connection([ownReview, {
+    ...ownReview, id: 'review-reply', databaseId: 2, createdAt: at(25).toISOString(),
+  }]) };
+  const reopenable = { ...thread('P2: separate finding', { outdated: false }), id: 'reopenable-thread' };
+  let observed;
+  const client = fixtureClient({ listed: [row(7)], get: () => pull(7, {
+    ...observed, mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY',
+  }) });
+  for (const [minute, head, status, discussion] of [
+    [0, HEAD, 'SUCCESS', [originalThread, reopenable]],
+    [10, NEXT, 'RUNNING', [originalThread, reopenable]],
+    [12, NEXT, 'FAILURE', [originalThread, reopenable]],
+    [25, BASE, 'SUCCESS', [confirmed, reopenable]],
+    [28, BASE, 'SUCCESS', [confirmed, { ...reopenable, isResolved: true }]],
+    [40, 'd'.repeat(40), 'RUNNING', [originalThread, reopenable]],
+  ]) {
+    const checks = status === 'RUNNING' ? [check('unit', null, { status: 'IN_PROGRESS' })] : [check('unit', status)];
+    observed = { head, checks, threads: discussion };
+    const result = await runSteward({ command: 'tick', client, profile, now: () => at(minute), log: () => {} });
+    assert.equal(result.prs[0].classification, '要修');
+  }
+  const data = readMetrics(stateDir);
+  const pushes = data.rounds.filter(({ type }) => type === 'push');
+  const { observations } = data.records.find(({ pr }) => pr === PR);
+  assert.equal(observations[pushes[0].id].checks[0].result, 'failed');
+  assert.deepEqual(observations[pushes[1].id].confirmedThreads, [originalThread.id]);
+  assert.deepEqual(observations[pushes[2].id].reopenedThreads, [reopenable.id]);
+  const { M1, M2, M3, M3Unknown, M4 } = calculateMetrics(data, { since: '2026-11-26' });
+  assert.deepEqual({ M1, M2, M3, M3Unknown, M4 }, {
+    M1: { samples: 3, p50: 15, p75: 15, p90: 15, unknown: 0 },
+    M2: 2 / 3, M3: 1 / 2, M3Unknown: 1, M4: 2,
+  });
+});
+
+test('507 SC8: observation read and write failures do not block the stop order', async (t) => {
+  for (const mode of ['bad-json', 'write-failure']) {
+    await t.test(mode, async (subtest) => {
+      const { stateDir, profile, orders, log } = setup(subtest);
+      profile.policies[REPO].guard = { stopAfter: 1 };
+      let head = HEAD;
+      const client = fixtureClient({ listed: [row(7)], get: () => pull(7, {
+        head, checks: [check('unit', 'FAILURE')],
+      }) });
+      const tick = (minute) => runSteward({ command: 'tick', client, profile,
+        now: () => at(minute), log: (line) => log.push(line) });
+      await tick(0);
+      const file = path.join(stateDir, 'guard', `${storageKey(PR)}.json`);
+      if (mode === 'bad-json') {
+        fs.writeFileSync(file, '{broken\n');
+      } else {
+        const rename = fs.renameSync;
+        subtest.mock.method(fs, 'renameSync', (source, destination) => {
+          if (destination === file) throw new Error('fixture observation write failure');
+          return rename(source, destination);
+        });
+      }
+      const previous = fs.readFileSync(file, 'utf8');
+      head = NEXT;
+      await tick(1);
+      await tick(2);
+      assert.equal(orders('stop_and_notify').length, 1);
+      assert.equal(readPr(stateDir, PR).halted, true);
+      assert.ok(log.some((line) => line.includes(`${PR} 度量观察失败：`)));
+      assert.equal(fs.readFileSync(file, 'utf8'), previous);
+    });
+  }
+});
+
+test('507 SC5: every archive receipt is terminal and a stale ack cannot clear a replacement', async (t) => {
+  for (const result of ['archived', 'skipped', 'gone', 'failed']) {
+    const { stateDir, profile, orders, cli } = setup(t);
+    writeFollower(stateDir, PR, original);
+    const client = fixtureClient({ listed: [], get: () => pull(7, { state: 'MERGED' }) });
+    await runSteward({ command: 'tick', client, profile, now: () => at(0), log: () => {} });
+    const [order] = orders('archive_follower');
+    const receipt = cli('steward-ack', '--order', order.id, '--result', result, '--note', 'fixture reason');
+    assert.equal(receipt.status, 0, receipt.stderr);
+    assert.equal(readReceipt(stateDir, order.id).result, result);
+    assert.equal(readReceipt(stateDir, order.id).note, 'fixture reason');
+    assert.equal(readFollower(stateDir, PR), null);
+    writeFollower(stateDir, PR, dedicated);
+    assert.equal(cli('steward-ack', '--order', order.id, '--result', 'archived').status, 0);
+    assert.equal(readReceipt(stateDir, order.id).result, result);
+    assert.equal(readFollower(stateDir, PR).session, dedicated.session);
+  }
 });
 
 test('SC2: a configured follower reply restarts the five-minute check timer', async (t) => {

@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -130,12 +131,13 @@ class StewardScriptTest(unittest.TestCase):
         self.assertEqual([item["type"] for item in frames], ["call"])
         self.assert_delivery(ids, False)
 
-    def test_halted_pr_dispatches_only_its_stop_order(self):
-        other, stop, old = self.seed(types=["nudge", "stop_and_notify", "ensure_follower"])
+    def test_halted_dispatches_legacy_stop_but_not_retired_or_repair_orders(self):
+        standby, stop, *legacy = self.seed(count=4, types=["checkpoint", "swap", "stop_and_notify", "nudge"])
         pr = "example-org/example-repo#1"
-        order_file = self.outbox / "orders" / f"{stop}.json"
-        stop_order = json.loads(order_file.read_text())
-        order_file.write_text(json.dumps({**stop_order, "pr": pr}), encoding="utf-8")
+        for order_id in [standby, stop, *legacy]:
+            order_file = self.outbox / "orders" / f"{order_id}.json"
+            order = json.loads(order_file.read_text())
+            order_file.write_text(json.dumps({**order, "pr": pr}), encoding="utf-8")
         pr_dir = self.state / "prs"
         pr_dir.mkdir()
         pr_key = hashlib.sha256(pr.encode()).hexdigest()
@@ -147,10 +149,70 @@ class StewardScriptTest(unittest.TestCase):
         self.assertEqual([item["type"] for item in frames], ["call", "complete"])
         message = frames[0]["params"]["message"]
         self.assertIn(stop, message)
-        self.assertIn(other, message)
-        self.assertNotIn(old, message)
-        self.assert_delivery([stop, other], True)
-        self.assert_delivery([old], False)
+        for order_id in [standby, *legacy]:
+            self.assertNotIn(order_id, message)
+        self.assert_delivery([stop], True)
+        self.assert_delivery([standby, *legacy], False)
+
+    def test_confirmed_merge_is_dispatched_despite_a_discovery_error(self):
+        config = Path(self.env["STEWARD_PROFILE"])
+        profile = json.loads(config.read_text())
+        profile["repos"].append("unavailable-org/example-repo")
+        config.write_text(json.dumps(profile), encoding="utf-8")
+        self.env["STEWARD_FIXTURE_PULL_MERGED"] = "1"
+        pr = "example-org/example-repo#7"
+        directory = self.state / "followers"
+        directory.mkdir(parents=True)
+        key = hashlib.sha256(pr.encode()).hexdigest()
+        (directory / f"{key}.json").write_text(json.dumps({
+            "pr": pr, "device": "ExampleDevice", "session": "example-session",
+            "kind": "dedicated", "takeover": False,
+        }), encoding="utf-8")
+
+        result, frames = self.run_host()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([item["type"] for item in frames], ["call", "complete"])
+        scan = json.loads((self.state / "last-scan.json").read_text())
+        self.assertEqual(scan["discoveryErrors"], [
+            {"scope": "unavailable-org/example-repo", "reason": "listOpenPulls: GitHub request failed (HTTP 403)"},
+        ])
+        order_file, = (self.outbox / "orders").glob("*.json")
+        order = json.loads(order_file.read_text())
+        self.assertEqual((order["pr"], order["type"]), (pr, "archive_follower"))
+        self.assertIn(f"指令 {order['id']} / archive_follower", frames[0]["params"]["message"])
+        self.assert_delivery([order["id"]], True)
+        self.assertTrue((directory / f"{key}.json").exists())
+
+    def test_archive_redelivery_uses_same_order_and_stops_after_timeout(self):
+        order_id, = self.seed(count=1, types=["archive_follower"])
+        order_file = self.outbox / "orders" / f"{order_id}.json"
+
+        def set_age(minutes):
+            order = json.loads(order_file.read_text())
+            order["created_at"] = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat()
+            order_file.write_text(json.dumps(order), encoding="utf-8")
+
+        set_age(1)
+        first, frames = self.run_host()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        first_key = frames[0]["params"]["idempotency_key"]
+        self.assertIn(f"指令 {order_id} / archive_follower", frames[0]["params"]["message"])
+        self.assert_delivery([order_id], True)
+        _, frames = self.run_host()
+        self.assertEqual([item["type"] for item in frames], ["complete"])
+
+        set_age(11)
+        retried, frames = self.run_host()
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertNotEqual(frames[0]["params"]["idempotency_key"], first_key)
+        self.assertIn(f"指令 {order_id} / archive_follower", frames[0]["params"]["message"])
+        self.assertEqual(json.loads(order_file.read_text())["attempts"], 2)
+
+        set_age(31)
+        expired, frames = self.run_host()
+        self.assertEqual(expired.returncode, 0, expired.stderr)
+        self.assertEqual([item["type"] for item in frames], ["complete"])
+        self.assertEqual(len(list((self.outbox / "orders").iterdir())), 1)
 
     def test_sc4_tick_failure_uses_stderr_only_and_never_dispatches(self):
         ids = self.seed()

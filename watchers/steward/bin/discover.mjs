@@ -10,11 +10,18 @@ export function actorKey(actor) {
 }
 
 export function scopeReasons(pr, profile) {
+  const actor = actorKey(pr.author);
+  const repo = pr.repo.toLowerCase();
+  const inScope = profile.authors.some((author) => author.toLowerCase() === actor)
+    || (actor?.startsWith('app/') && (profile.botScopes ?? []).some((scope) => {
+      const normalized = scope.toLowerCase();
+      return normalized === repo || normalized === `${repo.split('/')[0]}/*`;
+    }));
   return [
     ...(pr.state !== 'open' ? ['closed'] : []),
     ...(pr.draft ? ['draft'] : []),
-    ...(!profile.authors.some((author) => author.toLowerCase() === actorKey(pr.author)) ? ['author_not_listed'] : []),
-    ...(profile.excludeRepos.some((repo) => repo.toLowerCase() === pr.repo.toLowerCase()) ? ['excluded_repo'] : []),
+    ...(!inScope ? ['author_not_listed'] : []),
+    ...(profile.excludeRepos.some((excluded) => excluded.toLowerCase() === repo) ? ['excluded_repo'] : []),
   ];
 }
 
@@ -42,6 +49,7 @@ export async function discover(client, profile) {
     }
   }
   for (const repo of profile.repos) await collect(repo, () => client.listOpenPulls(repo));
+  for (const owner of profile.owners ?? []) await collect(`owner:${owner}`, () => client.searchOpenPullsByOwner(owner));
   if (profile.discoverByAuthor) {
     for (const author of profile.authors) await collect(author, () => client.searchOpenPulls(author));
   }

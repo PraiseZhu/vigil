@@ -1,7 +1,40 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { repairPushes, recurred } from './guard-rules.mjs';
 import { readOrders, readReceipt } from './outbox.mjs';
+
+function checkKey(check) {
+  return JSON.stringify([check.name, check.appId ?? null]);
+}
+
+const failed = (check) => check.required !== false && check.result === 'failed' && check.infra !== true;
+const passed = (check) => check.required !== false && check.result === 'passed';
+
+export function repairPushes(rounds, observations = {}) {
+  return rounds.filter(({ type, before_classification }) => type === 'push' && before_classification === '要修')
+    .map((push) => {
+      const observation = observations[push.id];
+      const before = push.before_required_checks;
+      const after = observation?.checks ?? push.after_required_checks;
+      const checks = after ?? [];
+      const previouslyPassing = new Set((before ?? []).filter(passed).map(checkKey));
+      const red = observation?.red === true || checks.some((check) => failed(check) && previouslyPassing.has(checkKey(check)));
+      const incomplete = !before || !after || checks.some((check) => check.required !== false && check.result === 'running');
+      return {
+        at: push.at, enteredAt: observation?.enteredAt ?? null,
+        red: red || (incomplete ? null : false),
+        failedChecks: checks.filter(failed).map(checkKey),
+        threads: observation?.threads ?? [],
+        confirmedThreads: observation?.confirmedThreads ?? [],
+        reopenedThreads: observation?.reopenedThreads ?? [],
+      };
+    });
+}
+
+function recurred(previous, current) {
+  return Boolean(current.reopenedThreads.length || (previous && (
+    current.confirmedThreads.some((id) => previous.threads.includes(id))
+    || current.failedChecks.some((key) => previous.failedChecks.includes(key)))));
+}
 
 export function files(directory, pattern) {
   try {
@@ -133,6 +166,6 @@ export function readMetrics(directory) {
   });
   const records = files(path.join(directory, 'guard'), /^[a-f0-9]{64}\.json$/)
     .map((file) => JSON.parse(fs.readFileSync(file, 'utf8')));
-  const orders = readOrders(directory);
+  const orders = readOrders(directory, { includeRetired: true });
   return { rounds, records, orders, receipts: Object.fromEntries(orders.map(({ id }) => [id, readReceipt(directory, id)])) };
 }

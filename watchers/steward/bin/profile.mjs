@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { COVERAGE_DEFAULTS } from './coverage-rules.mjs';
+import { DEFAULT_STOP_AFTER } from './guard-rules.mjs';
 import path from 'node:path';
 
 export const REPO = /^[a-z\d][a-z\d-]*\/(?!\.{1,2}$)[a-z\d_.-]+$/i;
@@ -66,11 +67,21 @@ function parseChores(chores, key) {
   }
 }
 
-function parsePolicy(value, key) {
+function parseGuard(value, key, fallback) {
+  const guard = value === undefined ? {} : object(value, key);
+  const stopAfter = Object.hasOwn(guard, 'stopAfter') ? guard.stopAfter : fallback;
+  if (!Number.isSafeInteger(stopAfter) || stopAfter < 1) throw new Error(`配置「${key}.stopAfter」必须是正整数`);
+  return { stopAfter };
+}
+
+function hasRetiredGuardKeys(guard) {
+  return guard && ['checkpointAfter', 'swapAfterRedPushes', 'ignoreChecks'].some((field) => Object.hasOwn(guard, field));
+}
+
+function parsePolicy(value, key, stopAfter) {
   const policy = object(value, key);
   parseChores(object(policy.chores ?? {}, `${key}.chores`), `${key}.chores`);
   const optionalChecks = object(policy.optionalChecks ?? {}, `${key}.optionalChecks`);
-  const guard = object(policy.guard === undefined ? {} : policy.guard, `${key}.guard`);
   const coverage = object(policy.coverage === undefined ? {} : policy.coverage, `${key}.coverage`);
   const timing = Object.fromEntries(['nudgeMinutes', 'notifyMinutes', 'waitNudgeMinutes'].map((field) => {
     const minutes = Object.hasOwn(coverage, field) ? coverage[field] : COVERAGE_DEFAULTS[field];
@@ -97,7 +108,7 @@ function parsePolicy(value, key) {
   if (!SEVERITIES.includes(threshold)) throw new Error(`无效的配置「${key}.codeScanning.threshold」`);
   return {
     ...policy,
-    guard: { ...guard, ignoreChecks: patterns(guard.ignoreChecks === undefined ? [] : guard.ignoreChecks, `${key}.guard.ignoreChecks`) },
+    guard: parseGuard(policy.guard, `${key}.guard`, stopAfter),
     coverage: timing,
     trustedReviewers,
     severityPatterns: Object.fromEntries(Object.entries(severityPatterns).map(
@@ -162,26 +173,39 @@ export function appForRepo(github, repo) {
   return Object.hasOwn(github.installations, owner) ? github.installations[owner] : undefined;
 }
 
-export function loadProfile({ env = process.env, file = env.STEWARD_PROFILE } = {}) {
+export function loadProfile({ env = process.env, file = env.STEWARD_PROFILE, log = console.error } = {}) {
   if (!file) throw new Error('缺少必需配置「STEWARD_PROFILE」：请指定本机配置文件');
   const profile = object(JSON.parse(fs.readFileSync(file, 'utf8')), 'profile');
   const authors = strings(requireConfig(profile, 'authors'), 'authors', (author) => AUTHOR.test(author));
   if (!authors.length) throw new Error('配置「authors」不能为空');
+  const owners = profile.owners === undefined ? [] : strings(profile.owners, 'owners', (owner) => OWNER.test(owner));
+  if (profile.owners !== undefined && !owners.length) throw new Error('配置「owners」不能为空');
+  const botScopes = profile.botScopes === undefined ? [] : strings(profile.botScopes, 'botScopes',
+    (scope) => REPO.test(scope) || /^[a-z\d][a-z\d-]*\/\*$/i.test(scope));
   const repos = strings(profile.repos ?? [], 'repos', (repo) => REPO.test(repo));
   const excludeRepos = strings(profile.excludeRepos ?? [], 'excludeRepos', (repo) => REPO.test(repo));
   const discoverByAuthor = profile.discoverByAuthor ?? false;
   if (typeof discoverByAuthor !== 'boolean') throw new Error('配置「discoverByAuthor」必须是布尔值');
-  if (!repos.length && !discoverByAuthor) throw new Error('配置「repos」不能为空，除非启用 discoverByAuthor');
+  if (!repos.length && !discoverByAuthor && !owners.length) {
+    throw new Error('配置「repos」不能为空，除非启用 discoverByAuthor 或配置 owners');
+  }
   const stateDir = requireConfig(profile, 'stateDir');
   if (typeof stateDir !== 'string' || !stateDir.trim()) throw new Error('配置「stateDir」必须是路径');
   const directory = path.dirname(path.resolve(file));
   const github = parseGithub(profile.github, directory);
-  const policies = Object.fromEntries(Object.entries(object(profile.policies ?? {}, 'policies')).map(([repo, policy]) => {
+  const guard = parseGuard(profile.guard, 'guard', DEFAULT_STOP_AFTER);
+  const rawPolicies = Object.entries(object(profile.policies ?? {}, 'policies'));
+  const policies = Object.fromEntries(rawPolicies.map(([repo, policy]) => {
     if (!REPO.test(repo)) throw new Error('配置「policies」必须以 owner/repo 为键');
-    return [repo.toLowerCase(), parsePolicy(policy, `policies.${repo}`)];
+    return [repo.toLowerCase(), parsePolicy(policy, `policies.${repo}`, guard.stopAfter)];
   }));
+  if (hasRetiredGuardKeys(profile.guard) || rawPolicies.some(([, policy]) => hasRetiredGuardKeys(policy.guard))) {
+    log('配置「guard」的 checkpointAfter、swapAfterRedPushes、ignoreChecks 已废弃、不再生效');
+  }
   return {
-    authors, repos, excludeRepos, discoverByAuthor, policies,
+    authors, repos, excludeRepos, discoverByAuthor, policies, guard,
+    owners: [...new Set(owners.map((owner) => owner.toLowerCase()))],
+    botScopes: [...new Set(botScopes.map((scope) => scope.toLowerCase()))],
     presence: parsePresence(profile.presence),
     stateDir: path.resolve(directory, stateDir),
     github,

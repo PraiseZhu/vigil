@@ -79,7 +79,7 @@ test('SC5 and SC6: online escalation and delivery retries are time based', () =>
   assert.deepEqual(retry.map(({ type, payload }) => [type, payload.attempt]), [['check_follower', 2]]);
 });
 
-test('SC7 and SC8: stage clears closed work and skips halted PRs', async () => {
+test('507 SC2/SC5: stage confirms a closed PR before clearing it and respects legacy halted state', async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'steward-coverage-'));
   const profile = { stateDir: directory };
   const now = () => BASE;
@@ -87,8 +87,9 @@ test('SC7 and SC8: stage clears closed work and skips halted PRs', async () => {
     writePr(directory, PR, { ...state(), classification: '要修' });
     writeFollower(directory, PR, follower());
     const pending = order({ type: 'check_follower', dedupeKey: 'stall' });
-    writeOrder(directory, pending);
-    await coverage({ profile, facts: [fact({ classification: '不管', reasons: [{ code: 'closed' }] })], now, log: () => {} });
+    await writeOrder(directory, pending);
+    await coverage({ profile, client: { getPull: async () => ({ state: 'CLOSED' }) },
+      facts: [fact({ classification: '不管', reasons: [{ code: 'closed' }] })], now, log: () => {} });
     assert.equal(readFollower(directory, PR), null);
     assert.deepEqual(readOrders(directory), []);
     writePr(directory, PR, { ...state(), classification: '要修', halted: true });
@@ -219,7 +220,7 @@ test('closed PRs missing from open discovery are cleaned, and one bad PR does no
     }, now: () => BASE, log: () => {} });
     await tick(async () => { throw new Error('no GitHub response'); });
     assert.ok(readFollower(directory, PR));
-    await tick(async () => ({ state: 'MERGED' }));
+    await tick(async () => ({ state: 'CLOSED' }));
     assert.equal(readFollower(directory, PR), null);
     assert.deepEqual(readOrders(directory), []);
     await coverage({ profile: { stateDir: directory }, facts: [
