@@ -44,6 +44,29 @@ STEWARD_PROFILE=path/to/local-profile.json node watchers/steward/bin/steward.mjs
 
 客户端方法名记在 `client.calls`，供测试核对。GitHub 规则或事实读取失败、连接截断、提交不一致或无法解释的合并状态不会判为没事。规则集或旧式分支保护要求解决讨论串、且已读事实只剩 P3 或其他机器人讨论串时，即使 GitHub 报 `BLOCKED`，也判「没事」并保留讨论串。未出现的已声明必需检查视为等待；只将真正的 `SKIPPED` 计入假绿灯。代码扫描开启时需要告警读取权限。发现读取使用分页；超过 GitHub 搜索上限或搜索返回不完整时显示范围错误。单 PR 超过 GraphQL 读取上限时显式标未知。无界面改动。
 
+## 试点仓的本地审查检查
+
+只在部署机的仓外配置中，为试点仓添加 `policies.<repo>.reviewTiers`。不从 PR 或被审仓读取规则。对应的 GitHub App 安装需要 PR 与 issue 读取权限、Checks 写权限；不回退到个人 `gh` 身份。改完先运行 `node watchers/steward/deploy.mjs --check`，无效清单会指出仓与配置字段。
+
+```json
+{
+  "reviewTiers": {
+    "none": ["**/*.md", "docs/**"],
+    "single": ["scripts/**", "**/*.test.mjs"],
+    "labelActor": "ExampleUser"
+  }
+}
+```
+
+- `none`、`single` 都是必填的 glob 字符串数组，可为空。glob 区分大小写，以仓根为起点，路径用 `/`；`*` 和 `?` 不跨目录，独立的 `**` 段跨目录。字符组和花括号不支持。
+- 同时命中两组取单审；只命中 `none` 免审；其余和空改动列表都走单审 + e2e。PR 取所有文件中的最高档，文件重命名会同时检查新、旧路径。
+- `labelActor` 填唯一受信任的 GitHub 用户登录名，不区分大小写。只认该用户打的、目前仍存在的 `审查:免审`、`审查:单审`、`审查:单审+e2e`；多个有效标签取最后打的。未配时不接受标签改档。
+- `tick` 只处理配置了该项、未被排除的仓，覆盖开放 PR（含草稿和不在跟进作者清单中的 PR）；`scan` 和 `tick --dry-run` 不写检查。
+
+检查名为 `local-review`，写在当前 head，`external_id` 是 `tier=none`、`tier=single` 或 `tier=full`。免审为 `completed/success`，标题以「免审：」开头。其余为 `queued`，标题为「等待本地审查：单审」或「等待本地审查：单审 + e2e」，摘要最多列 20 个决定档位的路径和规则。同 App、同名、同 head 的最新检查档位没变时保留原检查（包括已完成的审查结论）；变化时新建，失败仅记日志并在下个巡检重试。
+
+GitHub 检查按提交 SHA 而非 PR 号归属。同仓多个开放 PR 不应共用同一 head 且需要不同档位；启用必需检查前应确认试点流程避免这种情况。换档后的检查由下一轮巡检更新。
+
 ## 本地记录
 
 以小写 `owner/repo#号` 为 PR 主键，用其 SHA-256 作为文件名。 `state.mjs` 的 `readPr`、`writePr`、`withPrLock` 使用同一键；读取再更新须在同一把 PR 锁内，跨进程争锁失败显式报告。进程被强杀后如有残留锁，只能在确认对应进程已经退出后清除；不要删正在持有的锁。

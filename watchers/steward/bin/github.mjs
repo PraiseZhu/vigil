@@ -101,11 +101,11 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     }
   }
 
-  async function api(method, endpoint, { repo, paginate = false, body, verb = 'GET', appOnly = false } = {}) {
+  async function api(method, endpoint, { repo, paginate = false, body, verb = 'GET', appOnly = false, requireApp = false } = {}) {
     calls.push(method);
     const childEnv = { ...env, GH_PROMPT_DISABLED: '1' };
     const app = appForRepo(config, repo);
-    if (appOnly && config.mode === 'by-owner' && !app) {
+    if (!app && (requireApp || (appOnly && config.mode === 'by-owner'))) {
       throw new Error(`${method}: repository has no GitHub App installation`);
     }
     if (app) childEnv.GH_TOKEN = await appToken(app);
@@ -179,6 +179,34 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     async getPullState(repo, number) {
       const data = await api('getPullState', `${repoPath(repo)}/pulls/${positive(number)}`, { repo });
       return data?.state;
+    },
+    getReviewPull(repo, number) {
+      return api('getReviewPull', `${repoPath(repo)}/pulls/${positive(number)}`, { repo, requireApp: true });
+    },
+    async listPullFiles(repo, number) {
+      const method = 'listPullFiles';
+      return asPages(await api(method, `${repoPath(repo)}/pulls/${positive(number)}/files?per_page=100`,
+        { repo, paginate: true, requireApp: true }), method);
+    },
+    async listLabelEvents(repo, number) {
+      const method = 'listLabelEvents';
+      const events = asPages(await api(method, `${repoPath(repo)}/issues/${positive(number)}/events?per_page=100`,
+        { repo, paginate: true, requireApp: true }), method);
+      return events.filter((event) => ['labeled', 'unlabeled'].includes(event.event));
+    },
+    async listLocalReviewChecks(repo, head) {
+      if (!/^[a-f0-9]{40}$/i.test(head)) throw new Error('listLocalReviewChecks: invalid head SHA');
+      const pages = await api('listLocalReviewChecks',
+        `${repoPath(repo)}/commits/${head}/check-runs?check_name=local-review&filter=all&per_page=100`,
+        { repo, paginate: true, requireApp: true });
+      if (!Array.isArray(pages) || !pages.length || pages.some((page) => !Array.isArray(page?.check_runs))) {
+        throw new Error('listLocalReviewChecks: invalid or incomplete pages');
+      }
+      return pages.flatMap((page) => page.check_runs);
+    },
+    createLocalReviewCheck(repo, body) {
+      return api('createLocalReviewCheck', `${repoPath(repo)}/check-runs`,
+        { repo, verb: 'POST', body, requireApp: true });
     },
     async getBaseChecks(repo, branch) {
       const [, owner, name] = repoPath(repo).split('/');

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { COVERAGE_DEFAULTS } from './coverage-rules.mjs';
 import { DEFAULT_STOP_AFTER } from './guard-rules.mjs';
+import { compileReviewGlob } from './review-tiers.mjs';
 import path from 'node:path';
 
 export const REPO = /^[a-z\d][a-z\d-]*\/(?!\.{1,2}$)[a-z\d_.-]+$/i;
@@ -78,6 +79,23 @@ function hasRetiredGuardKeys(guard) {
   return guard && ['checkpointAfter', 'swapAfterRedPushes', 'ignoreChecks'].some((field) => Object.hasOwn(guard, field));
 }
 
+function parseReviewTiers(value, key) {
+  const policy = object(value, key);
+  const { labelActor } = policy;
+  if (labelActor !== undefined && (typeof labelActor !== 'string' || !OWNER.test(labelActor))) {
+    throw new Error(`配置「${key}.labelActor」必须是 GitHub 用户登录名`);
+  }
+  const entries = ['none', 'single'].map((tier) => {
+    const field = `${key}.${tier}`;
+    const globs = strings(policy[tier], field);
+    return [tier, globs.map((glob) => {
+      try { return compileReviewGlob(glob); }
+      catch { throw new Error(`配置「${field}」包含无效 glob：${JSON.stringify(glob)}`); }
+    })];
+  });
+  return { ...Object.fromEntries(entries), labelActor: labelActor?.toLowerCase() };
+}
+
 function parsePolicy(value, key, stopAfter) {
   const policy = object(value, key);
   parseChores(object(policy.chores ?? {}, `${key}.chores`), `${key}.chores`);
@@ -108,6 +126,7 @@ function parsePolicy(value, key, stopAfter) {
   if (!SEVERITIES.includes(threshold)) throw new Error(`无效的配置「${key}.codeScanning.threshold」`);
   return {
     ...policy,
+    ...(policy.reviewTiers === undefined ? {} : { reviewTiers: parseReviewTiers(policy.reviewTiers, `${key}.reviewTiers`) }),
     guard: parseGuard(policy.guard, `${key}.guard`, stopAfter),
     coverage: timing,
     trustedReviewers,
@@ -199,6 +218,11 @@ export function loadProfile({ env = process.env, file = env.STEWARD_PROFILE, log
     if (!REPO.test(repo)) throw new Error('配置「policies」必须以 owner/repo 为键');
     return [repo.toLowerCase(), parsePolicy(policy, `policies.${repo}`, guard.stopAfter)];
   }));
+  for (const [repo, policy] of Object.entries(policies)) {
+    if (policy.reviewTiers && !appForRepo(github, repo)) {
+      throw new Error(`配置「policies.${repo}.reviewTiers」需要对应的 GitHub App 安装`);
+    }
+  }
   if (hasRetiredGuardKeys(profile.guard) || rawPolicies.some(([, policy]) => hasRetiredGuardKeys(policy.guard))) {
     log('配置「guard」的 checkpointAfter、swapAfterRedPushes、ignoreChecks 已废弃、不再生效');
   }

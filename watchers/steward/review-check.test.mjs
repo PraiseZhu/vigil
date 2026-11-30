@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { createGithubClient } from './bin/github.mjs';
+import { loadProfile } from './bin/profile.mjs';
+import { runSteward } from './bin/steward.mjs';
+import { BASE, HEAD, NEXT, OUTSIDE, REPO, USER, fixtureClient, row } from './fixtures/pulls.mjs';
+
+const APP_ID = 123;
+
+function scenario(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'steward-review-check-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'profile.json');
+  fs.writeFileSync(file, JSON.stringify({
+    repos: [REPO, OUTSIDE], authors: [USER.login], stateDir: 'state',
+    github: { mode: 'by-owner', installations: {
+      'example-org': { appId: APP_ID, installationId: 456, privateKeyFile: 'test.pem' },
+    } },
+    policies: { [REPO]: { reviewTiers: {
+      none: ['**/*.md', 'docs/**'], single: ['scripts/**', '**/*.test.mjs'], labelActor: USER.login,
+    } } },
+  }));
+  const profile = loadProfile({ file });
+  const records = new Map();
+  const writes = [];
+  const logs = [];
+  const checks = [];
+  const failures = new Map();
+  const add = (number, files, head = HEAD) => records.set(number, { files, head, events: [] }).get(number);
+  const client = fixtureClient({ getState: () => 'open' });
+  client.listOpenPulls = async (repo) => repo === REPO
+    ? [...records.keys()].map((number) => row(number, { draft: number === 2 }))
+    : [row(3, { repo: OUTSIDE })];
+  client.getReviewPull = async (repo, number) => {
+    assert.equal(repo, REPO);
+    const data = records.get(number);
+    return {
+      number, state: 'open', head: { sha: data.head }, base: { sha: BASE, ref: 'main' },
+      changed_files: data.count ?? data.files.length,
+      labels: [...new Set(data.events.map((event) => event.label.name))].map((name) => ({ name })),
+    };
+  };
+  client.listPullFiles = async (repo, number) => records.get(number).files.map((file) =>
+    typeof file === 'string' ? { filename: file } : file);
+  client.listLabelEvents = async (repo, number) => records.get(number).events;
+  client.listLocalReviewChecks = async () => checks;
+  client.createLocalReviewCheck = async (repo, body) => {
+    assert.equal(repo, REPO);
+    writes.push(body);
+    if (failures.has(body.head_sha)) throw new Error(`createLocalReviewCheck: GitHub request failed (HTTP ${failures.get(body.head_sha)})`);
+    const created = { ...body, app: { id: APP_ID }, id: checks.length + 1 };
+    checks.push(created);
+    return created;
+  };
+  const tick = (options = {}) => runSteward({
+    command: 'tick', profile, client, log: (line) => logs.push(line), ...options,
+  });
+  return { add, tick, checks, writes, logs, client, failures, profile };
+}
+
+test('SC3: tick writes exact check payloads for both docs-only and draft PRs in a pilot repo', async (t) => {
+  const { add, tick, writes } = scenario(t);
+  add(1, ['README.md']);
+  add(2, ['scripts/task.mjs'], NEXT);
+  await tick();
+  assert.deepEqual(writes, [
+    {
+      name: 'local-review', head_sha: HEAD, external_id: 'tier=none', status: 'completed', conclusion: 'success',
+      output: { title: '免审：所有改动文件均命中免审规则', summary: '所有改动文件均命中免审规则\n\n    "README.md": "none: **/*.md"' },
+    },
+    {
+      name: 'local-review', head_sha: NEXT, external_id: 'tier=single', status: 'queued',
+      output: { title: '等待本地审查：单审', summary: '按改动文件最高档\n\n    "scripts/task.mjs": "single: scripts/**"' },
+    },
+  ]);
+});
+
+test('SC4: source and head match; preserve same-tier results, create on a new head or tier transition', async (t) => {
+  const { add, tick, checks, writes } = scenario(t);
+  const pr = add(1, ['scripts/task.mjs']);
+  checks.push({ name: 'local-review', head_sha: HEAD, external_id: 'tier=single', app: { id: 999 }, id: 1 });
+  checks.push({ name: 'local-review', head_sha: NEXT, external_id: 'tier=full', app: { id: APP_ID }, id: 2 });
+  await tick();
+  assert.equal(writes.length, 1);
+  Object.assign(checks.at(-1), { status: 'completed', conclusion: 'success' });
+  for (let round = 0; round < 3; round += 1) await tick();
+  assert.equal(writes.length, 1);
+  pr.head = NEXT;
+  await tick();
+  assert.equal(writes.length, 2);
+  assert.equal(writes.at(-1).head_sha, NEXT);
+  pr.events.push({ id: 1, event: 'labeled', label: { name: '审查:单审+e2e' }, actor: USER });
+  await tick();
+  assert.equal(writes.at(-1).status, 'queued');
+  assert.equal(writes.at(-1).external_id, 'tier=full');
+  pr.events.push({ id: 2, event: 'labeled', label: { name: '审查:免审' }, actor: USER });
+  await tick();
+  assert.equal(writes.length, 4);
+  assert.equal(writes.at(-1).external_id, 'tier=none');
+  assert.equal(writes.at(-1).conclusion, 'success');
+});
+
+test('SC5: no opt-in, exclusions, scan and dry-run do not write checks', async (t) => {
+  const { add, tick, writes, profile } = scenario(t);
+  add(1, ['README.md']);
+  await tick({ command: 'scan' });
+  await tick({ dryRun: true });
+  await tick({ profile: { ...profile, policies: {} } });
+  await tick({ profile: { ...profile, excludeRepos: [REPO.toUpperCase()] } });
+  assert.deepEqual(writes, []);
+});
+
+for (const status of [403, 500]) {
+  test(`SC6: HTTP ${status} logs the failed PR, continues the round and retries next tick`, async (t) => {
+    const { add, tick, logs, writes, failures } = scenario(t);
+    add(1, ['README.md']);
+    add(2, ['scripts/task.mjs'], NEXT);
+    failures.set(HEAD, status);
+    await tick();
+    assert.deepEqual(writes.map((write) => write.head_sha), [HEAD, NEXT]);
+    assert.ok(logs.some((line) => line.includes(`${REPO}#1：local-review`) && line.includes(`HTTP ${status}`)));
+    assert.ok(logs.includes('覆盖：已执行'));
+    failures.clear();
+    await tick();
+    assert.deepEqual(writes.map((write) => write.head_sha), [HEAD, NEXT, HEAD]);
+  });
+}
+
+test('file truncation and concurrent head changes never publish an exemption', async (t) => {
+  const { add, tick, writes, logs, client } = scenario(t);
+  const pr = add(1, ['README.md']);
+  pr.count = 2;
+  await tick();
+  assert.ok(logs.some((line) => line.includes('改动文件列表不完整')));
+  pr.count = 1;
+  client.listLocalReviewChecks = async () => { pr.head = NEXT; return []; };
+  await tick();
+  assert.ok(logs.some((line) => line.includes('读取期间变化')));
+  assert.deepEqual(writes, []);
+});
+
+test('renaming a full-tier file into documentation still requires full review', async (t) => {
+  const { add, tick, writes } = scenario(t);
+  add(1, [{ filename: 'docs/old.md', previous_filename: 'bin/task.mjs', status: 'renamed' }]);
+  await tick();
+  assert.equal(writes[0]?.external_id, 'tier=full');
+  assert.match(writes[0]?.output.summary, /bin\/task\.mjs/);
+});
+
+test('creating a local-review check never falls back to the personal gh login', async () => {
+  const client = createGithubClient({ mode: 'gh' }, { run: () => assert.fail('unexpected personal gh call') });
+  await assert.rejects(client.createLocalReviewCheck(REPO, {}), /no GitHub App installation/);
+});
