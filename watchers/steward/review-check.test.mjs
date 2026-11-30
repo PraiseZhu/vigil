@@ -148,16 +148,20 @@ test('file truncation and concurrent head changes never publish an exemption', a
   assert.deepEqual(writes, []);
 });
 
-test('shared head takes the highest tier once, independent of PR order', async (t) => {
-  const { add, tick, writes } = scenario(t);
-  add(1, ['bin/task.mjs']);
-  add(2, ['README.md']);
-  await tick();
-  await tick();
-  assert.equal(writes.length, 1);
-  assert.equal(writes[0]?.external_id, 'tier=full');
-  assert.equal(writes[0]?.status, 'queued');
-});
+for (const fullFirst of [true, false]) {
+  test(`shared head takes the highest tier once when full is ${fullFirst ? 'first' : 'last'}`, async (t) => {
+    const { add, tick, writes } = scenario(t);
+    const fullNumber = fullFirst ? 1 : 2;
+    add(1, [fullFirst ? 'bin/task.mjs' : 'README.md']);
+    add(2, [fullFirst ? 'README.md' : 'bin/task.mjs']);
+    await tick();
+    await tick();
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0]?.external_id, 'tier=full');
+    assert.equal(writes[0]?.status, 'queued');
+    assert.ok(writes[0]?.output.summary.includes(`由 #${fullNumber} 决定`));
+  });
+}
 
 test('a failed upgrade invalidates the previous success and retries normal publication', async (t) => {
   const { add, tick, checks, updates, logs, failures } = scenario(t);
