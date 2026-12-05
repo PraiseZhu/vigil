@@ -44,6 +44,53 @@ const BRANCH_CHECKS_QUERY = `query($owner:String!, $repo:String!, $ref:String!) 
     } } } }
   }
 }`;
+const COMMIT_CHECKS_QUERY = `query($owner:String!, $repo:String!, $sha:GitObjectID!) {
+  repository(owner:$owner, name:$repo) {
+    object(oid:$sha) { ... on Commit { oid statusCheckRollup {
+      contexts(first:100) { totalCount pageInfo { hasNextPage } nodes {
+        __typename
+        ... on CheckRun {
+          name status conclusion title summary text checkSuite { app { databaseId } }
+          annotations(first:50) { totalCount pageInfo { hasNextPage } nodes { annotationLevel message } }
+        }
+        ... on StatusContext { context state description }
+      } }
+    } } }
+  }
+}`;
+
+function completeNodes(connection) {
+  if (!Array.isArray(connection?.nodes) || connection.pageInfo?.hasNextPage !== false ||
+    connection.totalCount !== connection.nodes.length || connection.nodes.some((node) => !node)) {
+    throw new Error('getCommitChecks: missing or truncated GitHub data');
+  }
+  return connection.nodes;
+}
+
+const RUNNING_CHECK = new Set(['EXPECTED', 'IN_PROGRESS', 'PENDING', 'QUEUED', 'REQUESTED', 'WAITING']);
+const FAILED_CHECK = new Set(['ACTION_REQUIRED', 'CANCELLED', 'ERROR', 'FAILURE', 'STALE', 'STARTUP_FAILURE', 'TIMED_OUT']);
+
+// Historical required checks are selected by name from the result file, without today's branch rules.
+function historicalCheck(check, policy) {
+  const run = check.__typename === 'CheckRun';
+  const name = run ? check.name : check.context;
+  const conclusion = run ? (check.status === 'COMPLETED' ? check.conclusion : check.status) : check.state;
+  const result = RUNNING_CHECK.has(conclusion) ? 'running'
+    : FAILED_CHECK.has(conclusion) ? 'failed'
+      : conclusion === 'SKIPPED' ? 'skipped'
+        : ['SUCCESS', 'NEUTRAL'].includes(conclusion) ? 'passed' : 'unknown';
+  let infra = false;
+  if (result === 'failed') {
+    const annotations = run ? completeNodes(check.annotations) : [];
+    const failures = annotations.filter(({ annotationLevel }) => annotationLevel === 'FAILURE')
+      .map(({ message }) => String(message ?? ''));
+    const matches = (value) => (policy.infraPatterns ?? []).some((pattern) => pattern.test(value));
+    infra = policy.infraRequiresAllAnnotations && failures.length
+      ? failures.every(matches)
+      : matches([check.title, check.summary, check.text, check.description, ...failures].filter(Boolean).join('\n'));
+  }
+  return { name, appId: check.checkSuite?.app?.databaseId ?? null, result, infra };
+}
 
 function repoPath(repo) {
   if (typeof repo !== 'string' || !REPO.test(repo)) throw new Error('invalid GitHub repo');
@@ -218,6 +265,17 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
         query: BRANCH_CHECKS_QUERY, variables: { owner, repo: name, ref: `refs/heads/${branch}` },
       } });
       return data.repository?.ref?.target;
+    },
+    async getCommitChecks(repo, sha, policy = {}) {
+      if (!/^[a-f0-9]{40}$/i.test(sha)) throw new Error('getCommitChecks: invalid commit SHA');
+      const [, owner, name] = repoPath(repo).split('/');
+      const data = await api('getCommitChecks', 'graphql', { repo, verb: 'POST', body: {
+        query: COMMIT_CHECKS_QUERY, variables: { owner, repo: name, sha },
+      } });
+      const commit = data.repository?.object;
+      if (commit?.oid !== sha.toLowerCase()) throw new Error('getCommitChecks: commit unavailable');
+      if (commit.statusCheckRollup === null) return [];
+      return completeNodes(commit.statusCheckRollup?.contexts).map((check) => historicalCheck(check, policy));
     },
     listBranchRules(repo, branch) {
       return pages('listBranchRules', repo, `${repoPath(repo)}/rules/branches/${encodeURIComponent(branch)}?per_page=100`);
