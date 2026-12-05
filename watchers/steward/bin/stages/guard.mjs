@@ -33,11 +33,36 @@ function replyLowerBound(push, firstCheckAt, pr, log) {
   return Number.isFinite(observedAt) ? observedAt : null;
 }
 
-function observe(previous, fact, state, rounds, at, log) {
+async function detectBaseSync(client, fact, push, log) {
+  try {
+    if (!client?.getCommitParents) return false;
+    const parents = await client.getCommitParents(fact.repo, push.after_head);
+    if (parents.length < 2) return false;
+    // The old PR head is the feature side of the merge.
+    for (const { sha } of parents) {
+      if (sha === push.before_head) continue;
+      if (sha === fact.base || (await client.compareBase(fact.repo, sha, fact.base)).behindBy === 0) return true;
+    }
+    return false;
+  } catch (error) {
+    log(`守门：${fact.pr} 基础分支同步识别失败：${error.message}`);
+    return null;
+  }
+}
+
+async function observe(previous, fact, state, rounds, at, log, client) {
   const observations = { ...previous?.observations };
   const push = rounds.findLast(({ type }) => type === 'push');
-  if (push?.after_head === fact.head && push.before_classification === '要修') {
+  if (push?.after_head === fact.head) {
     const existing = observations[push.id];
+    const newPush = !existing && previous?.head !== fact.head;
+    const halted = existing?.halted ?? (newPush && state.halted);
+    const baseSync = newPush || existing?.baseSync === null ? await detectBaseSync(client, fact, push, log)
+      : existing?.baseSync ?? false;
+    observations[push.id] = { halted, baseSync };
+  }
+  if (push?.after_head === fact.head && push.before_classification === '要修') {
+    const existing = previous?.observations?.[push.id];
     const firstCheckAt = Math.min(...[existing?.firstCheckAt, fact.firstCheckAt]
       .map((value) => Date.parse(value)).filter(Number.isFinite));
     const pushedAt = replyLowerBound(push, firstCheckAt, fact.pr, log);
@@ -51,6 +76,7 @@ function observe(previous, fact, state, rounds, at, log) {
     const reopenedThreads = blockingThreads.filter((id) =>
       previous?.resolvedThreads?.includes(id) || existing?.reopenedThreads?.includes(id));
     const view = {
+      ...observations[push.id],
       enteredAt: existing?.enteredAt ?? (previous?.head === push.before_head ? previous.enteredAt : null),
       checks: (fact.requiredChecks ?? []).map(({ name, appId, result, infra }) => ({ name, appId, result, infra })),
       firstCheckAt: Number.isFinite(firstCheckAt) ? new Date(firstCheckAt).toISOString() : null,
@@ -71,7 +97,7 @@ function observe(previous, fact, state, rounds, at, log) {
     issued: previous?.issued ?? [] };
 }
 
-export async function guard({ profile, facts, dryRun, log = console.error, now = () => new Date() }) {
+export async function guard({ profile, facts, client, dryRun, log = console.error, now = () => new Date() }) {
   if (dryRun) {
     log(facts.some(({ classification }) => classification === '要修') ? '守门：预览' : '守门：未启用');
     return;
@@ -85,10 +111,11 @@ export async function guard({ profile, facts, dryRun, log = console.error, now =
         if (!state || state.head !== fact.head || state.classification !== fact.classification) return;
         const at = now().toISOString();
         const rounds = readRounds(directory, fact.pr);
+        let record;
         try {
           const file = guardFile(directory, fact.pr);
           const previous = readJson(file);
-          const record = observe(previous, fact, state, rounds, at, log);
+          record = await observe(previous, fact, state, rounds, at, log, client);
           if (JSON.stringify(record) !== JSON.stringify(previous)) atomicJson(file, record);
         } catch (error) {
           log(`守门：${fact.pr} 度量观察失败：${error.message}`);
@@ -105,7 +132,8 @@ export async function guard({ profile, facts, dryRun, log = console.error, now =
           return;
         }
         const stopAfter = profile.policies?.[fact.repo.toLowerCase()]?.guard?.stopAfter ?? profile.guard?.stopAfter;
-        const stop = decideStop({ state, stopAfter, pushes });
+        const stop = decideStop({ state, stopAfter,
+          pushes: pushes.filter(({ id }) => record?.observations[id]?.baseSync !== true) });
         if (!stop) return;
         const follower = readFollower(directory, fact.pr);
         const order = makeOrder({ type: 'stop_and_notify', pr: fact.pr, head: fact.head, dedupeKey: cycle,

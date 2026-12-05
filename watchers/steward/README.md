@@ -79,3 +79,20 @@ GitHub 检查按提交 SHA 而非 PR 号归属。同仓开放 PR 共用同一 he
 覆盖阶段使用 `ensure_follower`、`check_follower`、`takeover`、`pause_original`、`nudge`、`forward_blocker`、`notify_human` 和 `archive_follower`。停手发 `stop_and_notify`，已有未回执的停手指令仍可投递。旧的 `checkpoint` 和 `swap` 只供历史度量读取，不再投递或接受回执。
 
 确认 PR 已合并后，巡检为有完整登记的跟进方写一条归档指令；伙伴核实会话空闲、未置顶、没有其他开放 PR、本 PR 的定时跟进已停等条件后才归档。终态回执清除该跟进登记，超时只记日志。关闭但未合并只清登记，不归档。`tick --dry-run` 在 `plannedOrders` 列出本次会新增的归档指令，不写状态。
+
+## 新旧修复度量对比
+
+在常驻机的仓库根目录执行两条命令。旧版状态目录下应有 `results/`。在本机环境配置 `STEWARD_PROFILE`，使用有提交和检查读取权限的 GitHub 身份，并把输出路径设在仓外。
+
+```sh
+node watchers/steward/bin/baseline-legacy.mjs \
+  --state "$LEGACY_STATE_DIR" --since "$LEGACY_SINCE" --until "$LEGACY_UNTIL" --github > "$BASELINE_JSON"
+node watchers/steward/bin/steward-metrics.mjs \
+  --repo "$METRICS_REPO" --since "$CURRENT_SINCE" --until "$CURRENT_UNTIL" \
+  --baseline "$BASELINE_JSON" --legacy-label '旧巡检' --current-label '新巡检' > "$COMPARISON_MD"
+```
+
+- 两段时段分别填写。日期形式的 `--until` 包含 UTC 当天。新版 `--repo` 选取与旧版状态目录同一仓的记录，报告沿用传入的显示名。
+- 旧版 `pushedDurationMinutes` 只算修复推送，从派出到记录结果。新版 M1 从进入「要修」到观察到推送，旧版起点更晚。旧版 `durationMinutes`、`pushedWithLaterResultRatio` 仍可用于历史查询，对比使用 `pushedWithLaterPushRatio`。
+- `--github` 用旧结果保存的必需检查名称查询推送前后的提交，按总管配置里的基建故障规则判定改红。每个仓的同一提交只查一次，每次运行最多查询 2000 个提交。缺失、未完成或读失败的证据记为未知，改红率分母只计已知样本。
+- 新版观察从带有基础分支父提交的合并提交识别同步推送，并记下发现推送时是否已停手。`excluded` 单列两类推送，同一条可同时计入两列。M1、M2、M3、M4 和 `pushes` 只计修复推送。老观察缺少字段时按 `false` 读取。

@@ -60,11 +60,8 @@ const COMMIT_CHECKS_QUERY = `query($owner:String!, $repo:String!, $sha:GitObject
 }`;
 
 function completeNodes(connection) {
-  if (!Array.isArray(connection?.nodes) || connection.pageInfo?.hasNextPage !== false ||
-    connection.totalCount !== connection.nodes.length || connection.nodes.some((node) => !node)) {
-    throw new Error('getCommitChecks: missing or truncated GitHub data');
-  }
-  return connection.nodes;
+  return Array.isArray(connection?.nodes) && connection.pageInfo?.hasNextPage === false &&
+    connection.totalCount === connection.nodes.length && connection.nodes.every(Boolean) ? connection.nodes : null;
 }
 
 const RUNNING_CHECK = new Set(['EXPECTED', 'IN_PROGRESS', 'PENDING', 'QUEUED', 'REQUESTED', 'WAITING']);
@@ -79,17 +76,18 @@ function historicalCheck(check, policy) {
     : FAILED_CHECK.has(conclusion) ? 'failed'
       : conclusion === 'SKIPPED' ? 'skipped'
         : ['SUCCESS', 'NEUTRAL'].includes(conclusion) ? 'passed' : 'unknown';
-  let infra = false;
+  const normalized = { name, appId: check.checkSuite?.app?.databaseId ?? null, result, infra: false };
   if (result === 'failed') {
     const annotations = run ? completeNodes(check.annotations) : [];
+    if (!annotations) return { ...normalized, result: 'unknown' };
     const failures = annotations.filter(({ annotationLevel }) => annotationLevel === 'FAILURE')
       .map(({ message }) => String(message ?? ''));
     const matches = (value) => (policy.infraPatterns ?? []).some((pattern) => pattern.test(value));
-    infra = policy.infraRequiresAllAnnotations && failures.length
+    normalized.infra = policy.infraRequiresAllAnnotations && failures.length
       ? failures.every(matches)
       : matches([check.title, check.summary, check.text, check.description, ...failures].filter(Boolean).join('\n'));
   }
-  return { name, appId: check.checkSuite?.app?.databaseId ?? null, result, infra };
+  return normalized;
 }
 
 function repoPath(repo) {
@@ -187,6 +185,15 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     return asPages(await api(method, endpoint, { repo, paginate: true }), method);
   }
 
+  async function commitParents(method, repo, sha) {
+    if (!/^[a-f0-9]{40}$/i.test(sha)) throw new Error(`${method}: invalid commit SHA`);
+    const data = await api(method, `${repoPath(repo)}/commits/${sha}`, { repo });
+    if (!Array.isArray(data?.parents) || !data.parents.every((parent) => /^[a-f0-9]{40}$/i.test(parent?.sha))) {
+      throw new Error(`${method}: commit parents unavailable`);
+    }
+    return data.parents;
+  }
+
   async function searchPulls(method, qualifier) {
     const query = encodeURIComponent(`is:pr is:open ${qualifier}`);
     const pages = await api(method, `search/issues?q=${query}&per_page=100`, { paginate: true });
@@ -275,7 +282,9 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
       const commit = data.repository?.object;
       if (commit?.oid !== sha.toLowerCase()) throw new Error('getCommitChecks: commit unavailable');
       if (commit.statusCheckRollup === null) return [];
-      return completeNodes(commit.statusCheckRollup?.contexts).map((check) => historicalCheck(check, policy));
+      const contexts = completeNodes(commit.statusCheckRollup?.contexts);
+      if (!contexts) throw new Error('getCommitChecks: missing or truncated GitHub data');
+      return contexts.map((check) => historicalCheck(check, policy));
     },
     listBranchRules(repo, branch) {
       return pages('listBranchRules', repo, `${repoPath(repo)}/rules/branches/${encodeURIComponent(branch)}?per_page=100`);
@@ -286,9 +295,11 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     listAlertInstances(repo, number, alert) {
       return pages('listAlertInstances', repo, `${repoPath(repo)}/code-scanning/alerts/${positive(alert)}/instances?pr=${positive(number)}&per_page=100`);
     },
-    async alertCommitParents(repo, sha) {
-      if (!/^[a-f0-9]{40}$/i.test(sha)) throw new Error('invalid alert commit SHA');
-      return (await api('alertCommitParents', `${repoPath(repo)}/commits/${sha}`, { repo })).parents;
+    alertCommitParents(repo, sha) {
+      return commitParents('alertCommitParents', repo, sha);
+    },
+    getCommitParents(repo, sha) {
+      return commitParents('getCommitParents', repo, sha);
     },
     replyToThread(repo, number, commentId, body) {
       return api('replyToThread', `${repoPath(repo)}/pulls/${positive(number)}/comments/${positive(commentId)}/replies`,

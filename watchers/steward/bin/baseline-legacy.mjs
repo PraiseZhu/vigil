@@ -85,7 +85,11 @@ async function addRedMetrics(baseline, pushes, readChecks, maxReads) {
       githubReadLimitReached = true;
       return null;
     }
-    const pending = Promise.resolve().then(() => readChecks(repo, sha)).catch(() => {
+    const pending = Promise.resolve().then(async () => {
+      const checks = await readChecks(repo, sha);
+      if (!Array.isArray(checks)) throw new Error('GitHub checks unavailable');
+      return checks;
+    }).catch(() => {
       githubReadFailures += 1;
       return null;
     });
@@ -98,7 +102,8 @@ async function addRedMetrics(baseline, pushes, readChecks, maxReads) {
   for (const { repo, sourceHead, remoteHead, head, ci } of pushes) {
     const afterHead = remoteHead || head;
     const names = ci?.requiredChecks;
-    if (!REPO.test(repo ?? '') || !SHA.test(sourceHead ?? '') || !SHA.test(afterHead ?? '') ||
+    if (typeof repo !== 'string' || !REPO.test(repo) ||
+      typeof sourceHead !== 'string' || !SHA.test(sourceHead) || typeof afterHead !== 'string' || !SHA.test(afterHead) ||
       !Array.isArray(names) || !names.length || names.some((item) => typeof item?.name !== 'string' || !item.name)) {
       unknownRed += 1;
       continue;

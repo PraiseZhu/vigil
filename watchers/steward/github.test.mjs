@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createGithubClient } from './bin/github.mjs';
 import { runSteward } from './bin/steward.mjs';
-import { pull, REPO, USER } from './fixtures/pulls.mjs';
+import { check, connection, HEAD, pull, REPO, USER } from './fixtures/pulls.mjs';
 
 const ok = (value) => ({ status: 0, stdout: JSON.stringify(value) });
 
@@ -58,6 +58,34 @@ test('GitHub errors and truncated search are observable without leaking raw diag
   await assert.rejects(client.searchOpenPulls('app/example-qa'), { message: 'searchOpenPulls: incomplete search' });
   await assert.rejects(client.getPull(REPO, 1), { message: 'getPull: GitHub request failed (HTTP 429)' });
   await assert.rejects(client.getPull(REPO, 1), { message: 'getPull: GitHub GraphQL response incomplete' });
+});
+
+test('515 SC2: historical checks read exact commits and apply the steward infra policy', async () => {
+  const contexts = connection([
+    check('unit', 'FAILURE', { annotations: [['FAILURE', 'runner offline']] }),
+    check('build', 'FAILURE', { annotations: [['FAILURE', 'runner offline'], ['FAILURE', 'assertion failed']] }),
+    { __typename: 'StatusContext', context: 'external', state: 'SUCCESS' },
+  ]);
+  const client = createGithubClient({ mode: 'gh' }, {
+    env: {},
+    run: (_binary, args, options) => {
+      assert.equal(args[1], 'graphql');
+      const { query, variables } = JSON.parse(options.input);
+      assert.match(query, /object\(oid:\$sha\)/);
+      assert.deepEqual(variables, { owner: 'example-org', repo: 'example-repo', sha: HEAD });
+      return ok({ data: { repository: { object: { oid: HEAD, statusCheckRollup: { contexts } } } } });
+    },
+  });
+  const checks = await client.getCommitChecks(REPO, HEAD, {
+    infraPatterns: [/runner offline/i], infraRequiresAllAnnotations: true,
+  });
+  assert.deepEqual(checks, [
+    { name: 'unit', result: 'failed', appId: 1, infra: true },
+    { name: 'build', result: 'failed', appId: 1, infra: false },
+    { name: 'external', result: 'passed', appId: null, infra: false },
+  ]);
+  contexts.pageInfo.hasNextPage = true;
+  await assert.rejects(client.getCommitChecks(REPO, HEAD), /missing or truncated/);
 });
 
 test('507 SC3/SC4: owner search uses complete pages, scoped robots and canonical dedupe', async () => {

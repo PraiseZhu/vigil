@@ -553,6 +553,62 @@ test('507 SC3/SC5/SC7: partial discovery still closes confirmed PRs and previews
   assert.ok(log.some((line) => line.includes('archive_follower 超时未回执')));
 });
 
+test('515 SC3: merge from the base and a push while halted do not count as repairs', async (t) => {
+  const { stateDir, profile, orders } = setup(t);
+  profile.policies[REPO].guard = { stopAfter: 2 };
+  const synced = 'd'.repeat(40);
+  const repaired = 'e'.repeat(40);
+  const haltedHead = 'f'.repeat(40);
+  const olderBase = '1'.repeat(40);
+  const otherBranch = '2'.repeat(40);
+  let head = HEAD;
+  let conclusion = 'SUCCESS';
+  const parents = new Map([[synced, [HEAD, olderBase]], [repaired, [synced, otherBranch]],
+    [NEXT, [repaired]], [haltedHead, [NEXT]]]);
+  const reads = [];
+  const client = fixtureClient({ listed: [row(7)], get: () => pull(7, {
+    head, mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY', checks: [check('unit', conclusion)],
+  }) });
+  client.getCommitParents = async (repo, sha) => {
+    assert.equal(repo, REPO);
+    reads.push(sha);
+    return parents.get(sha).map((sha) => ({ sha }));
+  };
+  client.compareBase = async (repo, sha, base) => {
+    assert.equal(repo, REPO);
+    assert.equal(base, BASE);
+    return { behindBy: sha === olderBase ? 0 : 1 };
+  };
+  for (const [minute, next, result, halted] of [
+    [0, HEAD, 'SUCCESS', false],
+    [10, synced, 'FAILURE', false],
+    [20, repaired, 'SUCCESS', false],
+    [30, NEXT, 'FAILURE', true],
+    [35, NEXT, 'FAILURE', true],
+    [40, haltedHead, 'FAILURE', true],
+  ]) {
+    head = next;
+    conclusion = result;
+    await runSteward({ command: 'tick', client, profile, now: () => at(minute), log: () => {} });
+    assert.equal(readPr(stateDir, PR).halted, halted);
+    assert.equal(orders('stop_and_notify').length, halted ? 1 : 0);
+  }
+  assert.deepEqual(reads, [synced, repaired, NEXT, haltedHead]);
+  const data = readMetrics(stateDir);
+  const [basePush, unrelatedMerge, stoppingPush, haltedPush] = data.rounds.filter(({ type }) => type === 'push');
+  const { observations } = data.records.find(({ pr }) => pr === PR);
+  assert.deepEqual([basePush, unrelatedMerge, stoppingPush, haltedPush].map(({ id }) =>
+    [observations[id].baseSync, observations[id].halted]), [[true, false], [false, false], [false, false], [false, true]]);
+  assert.equal(orders('stop_and_notify')[0].payload.push_id, stoppingPush.id);
+
+  const { pushes, excluded, M1, M2, M3, M3Unknown, M4 } = calculateMetrics(data, { since: '2026-11-26' });
+  assert.deepEqual({ pushes, excluded, M1, M2, M3, M3Unknown, M4 }, {
+    pushes: 2, excluded: { halted: 1, baseSync: 1 },
+    M1: { samples: 2, p50: 10, p75: 10, p90: 10, unknown: 0 },
+    M2: 0.5, M3: 0.5, M3Unknown: 0, M4: 0,
+  });
+});
+
 test('507 SC8: metrics retain delayed check results, reviewer confirmation and reopened threads', async (t) => {
   const { stateDir, profile } = setup(t);
   profile.policies[REPO].trustedReviewers = ['app/example-reviewer'];
