@@ -44,6 +44,51 @@ const BRANCH_CHECKS_QUERY = `query($owner:String!, $repo:String!, $ref:String!) 
     } } } }
   }
 }`;
+const COMMIT_CHECKS_QUERY = `query($owner:String!, $repo:String!, $sha:GitObjectID!) {
+  repository(owner:$owner, name:$repo) {
+    object(oid:$sha) { ... on Commit { oid statusCheckRollup {
+      contexts(first:100) { totalCount pageInfo { hasNextPage } nodes {
+        __typename
+        ... on CheckRun {
+          name status conclusion title summary text checkSuite { app { databaseId } }
+          annotations(first:50) { totalCount pageInfo { hasNextPage } nodes { annotationLevel message } }
+        }
+        ... on StatusContext { context state description }
+      } }
+    } } }
+  }
+}`;
+
+function completeNodes(connection) {
+  return Array.isArray(connection?.nodes) && connection.pageInfo?.hasNextPage === false &&
+    connection.totalCount === connection.nodes.length && connection.nodes.every(Boolean) ? connection.nodes : null;
+}
+
+const RUNNING_CHECK = new Set(['EXPECTED', 'IN_PROGRESS', 'PENDING', 'QUEUED', 'REQUESTED', 'WAITING']);
+const FAILED_CHECK = new Set(['ACTION_REQUIRED', 'CANCELLED', 'ERROR', 'FAILURE', 'STALE', 'STARTUP_FAILURE', 'TIMED_OUT']);
+
+// Historical required checks are selected by name from the result file, without today's branch rules.
+function historicalCheck(check, policy) {
+  const run = check.__typename === 'CheckRun';
+  const name = run ? check.name : check.context;
+  const conclusion = run ? (check.status === 'COMPLETED' ? check.conclusion : check.status) : check.state;
+  const result = RUNNING_CHECK.has(conclusion) ? 'running'
+    : FAILED_CHECK.has(conclusion) ? 'failed'
+      : conclusion === 'SKIPPED' ? 'skipped'
+        : ['SUCCESS', 'NEUTRAL'].includes(conclusion) ? 'passed' : 'unknown';
+  const normalized = { name, appId: check.checkSuite?.app?.databaseId ?? null, result, infra: false };
+  if (result === 'failed') {
+    const annotations = run ? completeNodes(check.annotations) : [];
+    if (!annotations) return { ...normalized, infra: null };
+    const failures = annotations.filter(({ annotationLevel }) => annotationLevel === 'FAILURE')
+      .map(({ message }) => String(message ?? ''));
+    const matches = (value) => (policy.infraPatterns ?? []).some((pattern) => pattern.test(value));
+    normalized.infra = policy.infraRequiresAllAnnotations && failures.length
+      ? failures.every(matches)
+      : matches([check.title, check.summary, check.text, check.description, ...failures].filter(Boolean).join('\n'));
+  }
+  return normalized;
+}
 
 function repoPath(repo) {
   if (typeof repo !== 'string' || !REPO.test(repo)) throw new Error('invalid GitHub repo');
@@ -140,6 +185,15 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     return asPages(await api(method, endpoint, { repo, paginate: true }), method);
   }
 
+  async function commitParents(method, repo, sha) {
+    if (!/^[a-f0-9]{40}$/i.test(sha)) throw new Error(`${method}: invalid commit SHA`);
+    const data = await api(method, `${repoPath(repo)}/commits/${sha}`, { repo });
+    if (!Array.isArray(data?.parents) || !data.parents.every((parent) => /^[a-f0-9]{40}$/i.test(parent?.sha))) {
+      throw new Error(`${method}: commit parents unavailable`);
+    }
+    return data.parents;
+  }
+
   async function searchPulls(method, qualifier) {
     const query = encodeURIComponent(`is:pr is:open ${qualifier}`);
     const pages = await api(method, `search/issues?q=${query}&per_page=100`, { paginate: true });
@@ -219,6 +273,20 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
       } });
       return data.repository?.ref?.target;
     },
+    async getCommitChecks(repo, sha, policy = {}) {
+      if (!/^[a-f0-9]{40}$/i.test(sha)) throw new Error('getCommitChecks: invalid commit SHA');
+      const [, owner, name] = repoPath(repo).split('/');
+      const data = await api('getCommitChecks', 'graphql', { repo, verb: 'POST', body: {
+        query: COMMIT_CHECKS_QUERY, variables: { owner, repo: name, sha },
+      } });
+      const commit = data.repository?.object;
+      if (commit === null) return [];
+      if (commit?.oid !== sha.toLowerCase()) throw new Error('getCommitChecks: commit unavailable');
+      if (commit.statusCheckRollup === null) return [];
+      const contexts = completeNodes(commit.statusCheckRollup?.contexts);
+      if (!contexts) throw new Error('getCommitChecks: missing or truncated GitHub data');
+      return contexts.map((check) => historicalCheck(check, policy));
+    },
     listBranchRules(repo, branch) {
       return pages('listBranchRules', repo, `${repoPath(repo)}/rules/branches/${encodeURIComponent(branch)}?per_page=100`);
     },
@@ -228,9 +296,11 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     listAlertInstances(repo, number, alert) {
       return pages('listAlertInstances', repo, `${repoPath(repo)}/code-scanning/alerts/${positive(alert)}/instances?pr=${positive(number)}&per_page=100`);
     },
-    async alertCommitParents(repo, sha) {
-      if (!/^[a-f0-9]{40}$/i.test(sha)) throw new Error('invalid alert commit SHA');
-      return (await api('alertCommitParents', `${repoPath(repo)}/commits/${sha}`, { repo })).parents;
+    alertCommitParents(repo, sha) {
+      return commitParents('alertCommitParents', repo, sha);
+    },
+    getCommitParents(repo, sha) {
+      return commitParents('getCommitParents', repo, sha);
     },
     replyToThread(repo, number, commentId, body) {
       return api('replyToThread', `${repoPath(repo)}/pulls/${positive(number)}/comments/${positive(commentId)}/replies`,

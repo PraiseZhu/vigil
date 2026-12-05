@@ -26,6 +26,8 @@ test('SC5: ten repair pushes give exact nearest ranks and rates', () => {
   assert.equal(metrics.M2, 0.4);
   assert.equal(metrics.M3, 0.2);
   assert.equal(metrics.M4, 1);
+  assert.equal(metrics.pushes, 10);
+  assert.deepEqual(metrics.excluded, { halted: 0, baseSync: 0 });
 });
 
 test('SC6: empty CLI window emits null rates and ranks with exit 0', (t) => {
@@ -106,4 +108,6 @@ test('507 SC8: the metrics CLI still reads legacy guard orders, observations and
   assert.equal(metrics.M3, 0.5);
   assert.equal(metrics.M4, 1);
   assert.equal(metrics.M5.swaps, 1);
+  assert.equal(metrics.pushes, 2);
+  assert.deepEqual(metrics.excluded, { halted: 0, baseSync: 0 });
 });

@@ -4,9 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { calculateBaseline } from './bin/baseline-legacy.mjs';
 import { createGithubClient } from './bin/github.mjs';
 import { runSteward } from './bin/steward.mjs';
-import { pull, REPO, USER } from './fixtures/pulls.mjs';
+import { check, connection, HEAD, pull, REPO, USER } from './fixtures/pulls.mjs';
 
 const ok = (value) => ({ status: 0, stdout: JSON.stringify(value) });
 
@@ -58,6 +59,63 @@ test('GitHub errors and truncated search are observable without leaking raw diag
   await assert.rejects(client.searchOpenPulls('app/example-qa'), { message: 'searchOpenPulls: incomplete search' });
   await assert.rejects(client.getPull(REPO, 1), { message: 'getPull: GitHub request failed (HTTP 429)' });
   await assert.rejects(client.getPull(REPO, 1), { message: 'getPull: GitHub GraphQL response incomplete' });
+});
+
+test('515 SC2: historical checks read exact commits and apply the steward infra policy', async () => {
+  const contexts = connection([
+    check('unit', 'FAILURE', { annotations: [['FAILURE', 'runner offline']] }),
+    check('build', 'FAILURE', { annotations: [['FAILURE', 'runner offline'], ['FAILURE', 'assertion failed']] }),
+    { __typename: 'StatusContext', context: 'external', state: 'SUCCESS' },
+  ]);
+  const client = createGithubClient({ mode: 'gh' }, {
+    env: {},
+    run: (_binary, args, options) => {
+      assert.equal(args[1], 'graphql');
+      const { query, variables } = JSON.parse(options.input);
+      assert.match(query, /object\(oid:\$sha\)/);
+      assert.deepEqual(variables, { owner: 'example-org', repo: 'example-repo', sha: HEAD });
+      return ok({ data: { repository: { object: { oid: HEAD, statusCheckRollup: { contexts } } } } });
+    },
+  });
+  const checks = await client.getCommitChecks(REPO, HEAD, {
+    infraPatterns: [/runner offline/i], infraRequiresAllAnnotations: true,
+  });
+  assert.deepEqual(checks, [
+    { name: 'unit', result: 'failed', appId: 1, infra: true },
+    { name: 'build', result: 'failed', appId: 1, infra: false },
+    { name: 'external', result: 'passed', appId: null, infra: false },
+  ]);
+  contexts.nodes[0].annotations.pageInfo.hasNextPage = true;
+  assert.deepEqual((await client.getCommitChecks(REPO, HEAD))[0],
+    { name: 'unit', result: 'failed', appId: 1, infra: null });
+  contexts.pageInfo.hasNextPage = true;
+  await assert.rejects(client.getCommitChecks(REPO, HEAD), /missing or truncated/);
+});
+
+test('515 SC2: a missing commit is unknown without a GitHub read failure', async () => {
+  const missing = 'd'.repeat(40);
+  const unavailable = 'e'.repeat(40);
+  const client = createGithubClient({ mode: 'gh' }, {
+    env: {},
+    run: (_binary, _args, options) => {
+      const { sha } = JSON.parse(options.input).variables;
+      if (sha === missing) return ok({ data: { repository: { object: null } } });
+      if (sha === unavailable) return { status: 1, stderr: 'HTTP error (HTTP 503)' };
+      assert.equal(sha, HEAD);
+      return ok({ data: { repository: { object: { oid: HEAD, statusCheckRollup: {
+        contexts: connection([check('unit', 'SUCCESS')]),
+      } } } } });
+    },
+  });
+  const result = {
+    kind: 'mivo-repair-result', pushed: true, repo: REPO, number: 1, sourceHead: HEAD,
+    observedAt: '2026-01-01T00:01:00Z', ci: { requiredChecks: [{ name: 'unit' }] },
+  };
+  const { unknownRed, githubReadFailures, redRate } = await calculateBaseline([
+    { ...result, head: missing }, { ...result, head: unavailable },
+  ], { since: '2026-01-01', readChecks: client.getCommitChecks });
+  assert.deepEqual({ unknownRed, githubReadFailures, redRate },
+    { unknownRed: 2, githubReadFailures: 1, redRate: null });
 });
 
 test('507 SC3/SC4: owner search uses complete pages, scoped robots and canonical dedupe', async () => {
