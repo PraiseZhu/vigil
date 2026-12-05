@@ -42,11 +42,22 @@ function processGone(pid) {
   }
 }
 
+function readLock(lock) {
+  try {
+    return fs.readFileSync(lock, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
 // A run killed mid-write (for example by the scheduler timeout) never reaches
 // the unlink below. Take over such a lock only when the PID written in it is a
 // process that no longer exists; empty, unreadable or live owners stay locked.
-// Takeovers queue on a guard file, so the check and the unlink act as one step
-// and a writer never removes a lock that another writer has just created.
+// Takeovers queue on a guard file. The lock is read again after its owner is
+// known to be gone: from then on only a guarded takeover can remove that file
+// and no writer can create a new one in its place, so the unlink below never
+// removes a lock that another writer has just created.
 function takeOverStaleLock(lock) {
   const guard = `${lock}.takeover`;
   try {
@@ -56,16 +67,18 @@ function takeOverStaleLock(lock) {
     throw error;
   }
   try {
-    let content;
+    const content = readLock(lock);
+    if (content === null) return true;
+    const pid = Number(/^([1-9]\d*)\n$/.exec(content)?.[1]);
+    if (!pid || pid === process.pid || !processGone(pid)) return false;
+    const current = readLock(lock);
+    if (current === null) return true;
+    if (current !== content) return false;
     try {
-      content = fs.readFileSync(lock, 'utf8');
+      fs.unlinkSync(lock);
     } catch (error) {
-      if (error.code === 'ENOENT') return true;
-      throw error;
+      if (error.code !== 'ENOENT') throw error;
     }
-    const pid = /^([1-9]\d*)\n$/.exec(content)?.[1];
-    if (!pid || Number(pid) === process.pid || !processGone(Number(pid))) return false;
-    fs.unlinkSync(lock);
     return true;
   } finally {
     fs.unlinkSync(guard);

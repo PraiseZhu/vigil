@@ -293,6 +293,38 @@ test('PR locks left by a dead process are taken over; live, foreign and unreadab
   assert.equal(fs.readFileSync(`${lock}.takeover`, 'utf8'), `${process.ppid}\n`);
 });
 
+test('PR lock takeover leaves a lock created after the owner was read and retries a released one', async (t) => {
+  const directory = temporary(t);
+  const lock = path.join(directory, 'locks', `${storageKey(prKey(PR))}.lock`);
+  const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+  const readFileSync = fs.readFileSync;
+  const afterFirstRead = (change) => {
+    let pending = true;
+    t.mock.method(fs, 'readFileSync', function read(file, ...rest) {
+      const content = readFileSync.call(fs, file, ...rest);
+      if (pending && file === lock) {
+        pending = false;
+        change();
+      }
+      return content;
+    });
+  };
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+
+  // The owner read by the takeover releases its lock and another writer creates a new one.
+  fs.writeFileSync(lock, `${deadPid}\n`);
+  afterFirstRead(() => fs.writeFileSync(lock, `${process.ppid}\n`));
+  await assert.rejects(withPrLock(directory, PR, () => assert.fail('took a lock created by another writer')), /state locked/);
+  assert.equal(readFileSync.call(fs, lock, 'utf8'), `${process.ppid}\n`);
+  t.mock.restoreAll();
+
+  // The owner releases its lock and nobody else takes it: the takeover retries and gets it.
+  fs.writeFileSync(lock, `${deadPid}\n`);
+  afterFirstRead(() => fs.unlinkSync(lock));
+  assert.equal(await withPrLock(directory, PR, () => 'retried'), 'retried');
+  assert.deepEqual(fs.readdirSync(path.dirname(lock)), []);
+});
+
 test('507 SC2/SC3/SC4/SC7: new and legacy profile fields are handled independently', (t) => {
   assert.deepEqual(profile.owners, ['exampleuser']);
   assert.deepEqual(profile.botScopes, ['exampleuser/*', REPO]);
