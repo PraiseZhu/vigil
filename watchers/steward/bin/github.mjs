@@ -280,6 +280,7 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
         query: COMMIT_CHECKS_QUERY, variables: { owner, repo: name, sha },
       } });
       const commit = data.repository?.object;
+      if (commit === null) return [];
       if (commit?.oid !== sha.toLowerCase()) throw new Error('getCommitChecks: commit unavailable');
       if (commit.statusCheckRollup === null) return [];
       const contexts = completeNodes(commit.statusCheckRollup?.contexts);
