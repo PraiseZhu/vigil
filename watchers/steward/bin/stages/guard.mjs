@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { actorKey } from '../discover.mjs';
-import { decideStop, stopCycle } from '../guard-rules.mjs';
+import { DEFAULT_STOP_AFTER, stopCycle } from '../guard-rules.mjs';
 import { readFollower } from '../followers.mjs';
 import { repairPushes } from '../metrics.mjs';
 import { makeOrder, readOrder, writeOrder } from '../outbox.mjs';
@@ -33,11 +33,45 @@ function replyLowerBound(push, firstCheckAt, pr, log) {
   return Number.isFinite(observedAt) ? observedAt : null;
 }
 
-function observe(previous, fact, state, rounds, at, log) {
+async function detectBaseSync(client, fact, push, log) {
+  try {
+    if (!client?.getCommitParents) return false;
+    const parents = await client.getCommitParents(fact.repo, push.after_head);
+    if (parents.length < 2) return false;
+    // The old PR head is the feature side of the merge.
+    for (const { sha } of parents) {
+      if (sha === push.before_head) continue;
+      if (sha === fact.base || (await client.compareBase(fact.repo, sha, fact.base)).behindBy === 0) return true;
+    }
+    return false;
+  } catch (error) {
+    log(`守门：${fact.pr} 基础分支同步识别失败：${error.message}`);
+    return null;
+  }
+}
+
+async function observe(previous, fact, state, push, stopPushes, at, log, client) {
   const observations = { ...previous?.observations };
-  const push = rounds.findLast(({ type }) => type === 'push');
-  if (push?.after_head === fact.head && push.before_classification === '要修') {
+  if (push?.after_head === fact.head) {
     const existing = observations[push.id];
+    const newPush = !existing && previous?.head !== fact.head;
+    const halted = existing?.halted ?? (newPush && state.halted);
+    let baseSync = existing?.baseSync ?? false;
+    if (newPush || existing?.baseSync === null) {
+      baseSync = await detectBaseSync(client, fact, push, log);
+      if (baseSync === null && existing?.baseSync === null) baseSync = false;
+    }
+    observations[push.id] = { halted, baseSync };
+  }
+  // Retry unresolved pushes before deciding whether the current head should stop.
+  for (const candidate of stopPushes) {
+    const view = observations[candidate.id];
+    if (view?.baseSync === null) {
+      observations[candidate.id] = { ...view, baseSync: (await detectBaseSync(client, fact, candidate, log)) ?? false };
+    }
+  }
+  if (push?.after_head === fact.head && push.before_classification === '要修') {
+    const existing = previous?.observations?.[push.id];
     const firstCheckAt = Math.min(...[existing?.firstCheckAt, fact.firstCheckAt]
       .map((value) => Date.parse(value)).filter(Number.isFinite));
     const pushedAt = replyLowerBound(push, firstCheckAt, fact.pr, log);
@@ -51,6 +85,7 @@ function observe(previous, fact, state, rounds, at, log) {
     const reopenedThreads = blockingThreads.filter((id) =>
       previous?.resolvedThreads?.includes(id) || existing?.reopenedThreads?.includes(id));
     const view = {
+      ...observations[push.id],
       enteredAt: existing?.enteredAt ?? (previous?.head === push.before_head ? previous.enteredAt : null),
       checks: (fact.requiredChecks ?? []).map(({ name, appId, result, infra }) => ({ name, appId, result, infra })),
       firstCheckAt: Number.isFinite(firstCheckAt) ? new Date(firstCheckAt).toISOString() : null,
@@ -71,7 +106,7 @@ function observe(previous, fact, state, rounds, at, log) {
     issued: previous?.issued ?? [] };
 }
 
-export async function guard({ profile, facts, dryRun, log = console.error, now = () => new Date() }) {
+export async function guard({ profile, facts, client, dryRun, log = console.error, now = () => new Date() }) {
   if (dryRun) {
     log(facts.some(({ classification }) => classification === '要修') ? '守门：预览' : '守门：未启用');
     return;
@@ -85,17 +120,24 @@ export async function guard({ profile, facts, dryRun, log = console.error, now =
         if (!state || state.head !== fact.head || state.classification !== fact.classification) return;
         const at = now().toISOString();
         const rounds = readRounds(directory, fact.pr);
+        const latestPush = rounds.findLast(({ type }) => type === 'push');
+        const { cycle, pushes } = stopCycle(rounds);
+        const stopAfter = profile.policies?.[fact.repo.toLowerCase()]?.guard?.stopAfter
+          ?? profile.guard?.stopAfter ?? DEFAULT_STOP_AFTER;
+        const canReachThreshold = state.classification === '要修' && !state.halted
+          && latestPush?.after_head === state.head && pushes.length >= stopAfter;
+        const stopPushes = canReachThreshold && latestPush.id !== pushes.at(-1).id ? [...pushes, latestPush] : pushes;
+        let record;
         try {
           const file = guardFile(directory, fact.pr);
           const previous = readJson(file);
-          const record = observe(previous, fact, state, rounds, at, log);
+          record = await observe(previous, fact, state, latestPush, canReachThreshold ? stopPushes : [], at, log, client);
           if (JSON.stringify(record) !== JSON.stringify(previous)) atomicJson(file, record);
         } catch (error) {
           log(`守门：${fact.pr} 度量观察失败：${error.message}`);
         }
         if (state.halted) return;
-        const { cycle, pushes } = stopCycle(rounds);
-        const heads = new Set(pushes.map(({ after_head }) => after_head));
+        const heads = new Set([...pushes, latestPush].filter(Boolean).map(({ after_head }) => after_head));
         const existingStop = [...heads].some((head) => {
           const { id } = makeOrder({ type: 'stop_and_notify', pr: fact.pr, head, dedupeKey: cycle, reason: '', created_at: at });
           return readOrder(directory, id)?.id === id;
@@ -104,13 +146,19 @@ export async function guard({ profile, facts, dryRun, log = console.error, now =
           writePr(directory, fact.pr, { ...state, halted: true });
           return;
         }
-        const stopAfter = profile.policies?.[fact.repo.toLowerCase()]?.guard?.stopAfter ?? profile.guard?.stopAfter;
-        const stop = decideStop({ state, stopAfter, pushes });
-        if (!stop) return;
+        if (!canReachThreshold) return;
+        const latestSync = record?.observations[latestPush.id]?.baseSync;
+        if (latestPush.id !== pushes.at(-1).id && latestSync !== true) return;
+        const repairs = [];
+        for (const push of pushes) {
+          const baseSync = record ? record.observations[push.id]?.baseSync : await detectBaseSync(client, fact, push, log);
+          if (baseSync !== true) repairs.push(push);
+        }
+        if (repairs.length < stopAfter) return;
         const follower = readFollower(directory, fact.pr);
         const order = makeOrder({ type: 'stop_and_notify', pr: fact.pr, head: fact.head, dedupeKey: cycle,
-          reason: `已修复推送 ${stop.count} 次，仍要修`, created_at: at, payload: {
-            push_id: stop.pushId, target: follower ? {
+          reason: `已修复推送 ${repairs.length} 次，仍要修`, created_at: at, payload: {
+            push_id: repairs.at(-1).id, target: follower ? {
               device: follower.device ?? null, session: follower.session ?? null,
               kind: follower.kind, takeover: follower.takeover === true,
             } : null,

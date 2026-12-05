@@ -6,8 +6,18 @@ function checkKey(check) {
   return JSON.stringify([check.name, check.appId ?? null]);
 }
 
-const failed = (check) => check.required !== false && check.result === 'failed' && check.infra !== true;
+const failed = (check) => check.required !== false && check.result === 'failed'
+  && check.infra !== true && check.infra !== null;
 const passed = (check) => check.required !== false && check.result === 'passed';
+
+export function pushRed(before, after, { incomplete = false } = {}) {
+  const previouslyPassing = new Set((before ?? []).filter(passed).map(checkKey));
+  const checks = after ?? [];
+  if (checks.some((check) => failed(check) && previouslyPassing.has(checkKey(check)))) return true;
+  const pending = checks.some((check) => check.required !== false && (check.result === 'running'
+    || (check.result === 'failed' && check.infra === null && previouslyPassing.has(checkKey(check)))));
+  return !before || !after || incomplete || pending ? null : false;
+}
 
 export function repairPushes(rounds, observations = {}) {
   return rounds.filter(({ type, before_classification }) => type === 'push' && before_classification === '要修')
@@ -16,12 +26,9 @@ export function repairPushes(rounds, observations = {}) {
       const before = push.before_required_checks;
       const after = observation?.checks ?? push.after_required_checks;
       const checks = after ?? [];
-      const previouslyPassing = new Set((before ?? []).filter(passed).map(checkKey));
-      const red = observation?.red === true || checks.some((check) => failed(check) && previouslyPassing.has(checkKey(check)));
-      const incomplete = !before || !after || checks.some((check) => check.required !== false && check.result === 'running');
       return {
         at: push.at, enteredAt: observation?.enteredAt ?? null,
-        red: red || (incomplete ? null : false),
+        red: observation?.red === true || pushRed(before, after),
         failedChecks: checks.filter(failed).map(checkKey),
         threads: observation?.threads ?? [],
         confirmedThreads: observation?.confirmedThreads ?? [],
@@ -110,8 +117,21 @@ export function calculateMetrics({ rounds, records = [], orders = [], receipts =
   let red = 0;
   let unknownRed = 0;
   let recurrences = 0;
+  const excluded = { halted: 0, baseSync: 0 };
   for (const [pr, log] of logs) {
-    const pushes = repairPushes(log, observed.get(pr)?.observations);
+    const observations = observed.get(pr)?.observations ?? {};
+    const eligible = log.filter(({ type, id, at }) => {
+      if (type !== 'push') return false;
+      const observation = observations[id];
+      const halted = observation?.halted === true;
+      const baseSync = observation?.baseSync === true;
+      if (inWindow(at)) {
+        if (halted) excluded.halted += 1;
+        if (baseSync) excluded.baseSync += 1;
+      }
+      return !halted && !baseSync;
+    });
+    const pushes = repairPushes(eligible, observations);
     const windowPushes = pushes.filter(({ at }) => inWindow(at));
     total += windowPushes.length;
     repeated += Math.max(windowPushes.length - 1, 0);
@@ -141,6 +161,8 @@ export function calculateMetrics({ rounds, records = [], orders = [], receipts =
   }
 
   return {
+    pushes: total,
+    excluded,
     M1: { ...distribution(durations, [50, 75, 90]), unknown: total - durations.length },
     M2: total ? repeated / total : null,
     M3: total > unknownRed ? red / (total - unknownRed) : null,
