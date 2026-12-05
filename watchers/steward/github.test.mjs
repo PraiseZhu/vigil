@@ -84,6 +84,9 @@ test('515 SC2: historical checks read exact commits and apply the steward infra 
     { name: 'build', result: 'failed', appId: 1, infra: false },
     { name: 'external', result: 'passed', appId: null, infra: false },
   ]);
+  contexts.nodes[0].annotations.pageInfo.hasNextPage = true;
+  assert.deepEqual((await client.getCommitChecks(REPO, HEAD))[0],
+    { name: 'unit', result: 'failed', appId: 1, infra: null });
   contexts.pageInfo.hasNextPage = true;
   await assert.rejects(client.getCommitChecks(REPO, HEAD), /missing or truncated/);
 });

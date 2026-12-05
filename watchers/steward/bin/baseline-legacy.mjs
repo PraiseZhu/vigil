@@ -101,7 +101,9 @@ async function addRedMetrics(baseline, pushes, readChecks, maxReads) {
   let unknownRed = 0;
   for (const { repo, sourceHead, remoteHead, head, ci } of pushes) {
     const afterHead = remoteHead || head;
-    const names = ci?.requiredChecks;
+    // The legacy policy appends an alerts API result, which isn't a commit check.
+    const names = Array.isArray(ci?.requiredChecks)
+      ? ci.requiredChecks.filter((item) => item?.kind !== 'code-scanning') : null;
     if (typeof repo !== 'string' || !REPO.test(repo) ||
       typeof sourceHead !== 'string' || !SHA.test(sourceHead) || typeof afterHead !== 'string' || !SHA.test(afterHead) ||
       !Array.isArray(names) || !names.length || names.some((item) => typeof item?.name !== 'string' || !item.name)) {
@@ -113,7 +115,7 @@ async function addRedMetrics(baseline, pushes, readChecks, maxReads) {
     const after = (await read(repo, afterHead))?.filter(({ name }) => required.has(name));
     const complete = (checks) => checks && checks.every(({ result }) => result !== 'unknown')
       && [...required].every((name) => checks.some((check) => check.name === name));
-    if (!complete(before) || !complete(after) || after.some(({ result }) => result === 'running')) {
+    if (!complete(before) || !complete(after) || after.some(({ result, infra }) => result === 'running' || infra === null)) {
       unknownRed += 1;
       continue;
     }

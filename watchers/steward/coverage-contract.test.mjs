@@ -609,6 +609,34 @@ test('515 SC3: merge from the base and a push while halted do not count as repai
   });
 });
 
+test('515 SC3: unavailable merge evidence does not stop a PR on a base sync push', async (t) => {
+  const { stateDir, profile, orders } = setup(t);
+  profile.policies[REPO].guard = { stopAfter: 1 };
+  const synced = 'd'.repeat(40);
+  let head = HEAD;
+  let unavailable = true;
+  const client = fixtureClient({ listed: [row(7)], get: () => pull(7, { head, checks: [check('unit', 'FAILURE')] }) });
+  client.getCommitParents = async (_repo, sha) => {
+    if (unavailable) throw new Error('GitHub temporarily unavailable');
+    return (sha === synced ? [HEAD, BASE] : [synced]).map((sha) => ({ sha }));
+  };
+  const tick = (minute) => runSteward({ command: 'tick', client, profile, now: () => at(minute), log: () => {} });
+  const stopped = () => orders('stop_and_notify').length;
+  await tick(0);
+  head = synced;
+  await tick(1);
+  assert.equal(stopped(), 0);
+  assert.equal(readPr(stateDir, PR).halted, false);
+  unavailable = false;
+  await tick(2);
+  assert.equal(stopped(), 0);
+  assert.equal(calculateMetrics(readMetrics(stateDir), { since: '2026-11-26' }).excluded.baseSync, 1);
+  head = NEXT;
+  await tick(3);
+  assert.equal(stopped(), 1);
+  assert.equal(readPr(stateDir, PR).halted, true);
+});
+
 test('507 SC8: metrics retain delayed check results, reviewer confirmation and reopened threads', async (t) => {
   const { stateDir, profile } = setup(t);
   profile.policies[REPO].trustedReviewers = ['app/example-reviewer'];

@@ -98,3 +98,21 @@ test('515 SC2: lookup budget counts unique reads and leaves unsampled pushes unk
   assert.equal(baseline.githubReadLimitReached, true);
   assert.equal(baseline.githubReadFailures, 0);
 });
+
+test('515 SC2: synthetic scanning rows and failed source-check annotations do not hide a red push', async () => {
+  const result = {
+    kind: 'mivo-repair-result', pushed: true, repo: 'example-org/example-repo', number: 1,
+    observedAt: at(1), sourceHead: head(1), head: head(2), ci: { requiredChecks: [
+      { name: 'code-scanning', kind: 'code-scanning' }, { name: 'unit' }, { name: 'build' },
+    ] },
+  };
+  const checks = {
+    [head(1)]: [required('unit', 'passed'), required('build', 'failed', null)],
+    [head(2)]: [required('unit', 'failed'), required('build', 'passed')],
+    [head(3)]: [required('unit', 'failed', null), required('build', 'passed')],
+  };
+  const { red, unknownRed, redRate } = await calculateBaseline([result, { ...result, head: head(3) }], {
+    since: '2026-01-01', readChecks: (_repo, sha) => checks[sha],
+  });
+  assert.deepEqual({ red, unknownRed, redRate }, { red: 1, unknownRed: 1, redRate: 1 });
+});

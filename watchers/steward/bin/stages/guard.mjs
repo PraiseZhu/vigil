@@ -132,8 +132,13 @@ export async function guard({ profile, facts, client, dryRun, log = console.erro
           return;
         }
         const stopAfter = profile.policies?.[fact.repo.toLowerCase()]?.guard?.stopAfter ?? profile.guard?.stopAfter;
-        const stop = decideStop({ state, stopAfter,
-          pushes: pushes.filter(({ id }) => record?.observations[id]?.baseSync !== true) });
+        if (!decideStop({ state, stopAfter, pushes })) return;
+        const repairs = [];
+        for (const push of pushes) {
+          const baseSync = record ? record.observations[push.id]?.baseSync : await detectBaseSync(client, fact, push, log);
+          if (baseSync === undefined || baseSync === false) repairs.push(push);
+        }
+        const stop = decideStop({ state, stopAfter, pushes: repairs });
         if (!stop) return;
         const follower = readFollower(directory, fact.pr);
         const order = makeOrder({ type: 'stop_and_notify', pr: fact.pr, head: fact.head, dedupeKey: cycle,

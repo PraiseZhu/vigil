@@ -79,7 +79,7 @@ function historicalCheck(check, policy) {
   const normalized = { name, appId: check.checkSuite?.app?.databaseId ?? null, result, infra: false };
   if (result === 'failed') {
     const annotations = run ? completeNodes(check.annotations) : [];
-    if (!annotations) return { ...normalized, result: 'unknown' };
+    if (!annotations) return { ...normalized, infra: null };
     const failures = annotations.filter(({ annotationLevel }) => annotationLevel === 'FAILURE')
       .map(({ message }) => String(message ?? ''));
     const matches = (value) => (policy.infraPatterns ?? []).some((pattern) => pattern.test(value));
