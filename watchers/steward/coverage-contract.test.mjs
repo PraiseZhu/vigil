@@ -614,10 +614,10 @@ test('515 SC3: unavailable merge evidence does not stop a PR on a base sync push
   profile.policies[REPO].guard = { stopAfter: 1 };
   const synced = 'd'.repeat(40);
   let head = HEAD;
-  let unavailable = true;
+  let syncReads = 0;
   const client = fixtureClient({ listed: [row(7)], get: () => pull(7, { head, checks: [check('unit', 'FAILURE')] }) });
   client.getCommitParents = async (_repo, sha) => {
-    if (unavailable) throw new Error('GitHub temporarily unavailable');
+    if (sha === synced && ++syncReads === 1) throw new Error('GitHub temporarily unavailable');
     return (sha === synced ? [HEAD, BASE] : [synced]).map((sha) => ({ sha }));
   };
   const tick = (minute) => runSteward({ command: 'tick', client, profile, now: () => at(minute), log: () => {} });
@@ -627,12 +627,10 @@ test('515 SC3: unavailable merge evidence does not stop a PR on a base sync push
   await tick(1);
   assert.equal(stopped(), 0);
   assert.equal(readPr(stateDir, PR).halted, false);
-  unavailable = false;
-  await tick(2);
-  assert.equal(stopped(), 0);
+  assert.equal(syncReads, 2);
   assert.equal(calculateMetrics(readMetrics(stateDir), { since: '2026-11-26' }).excluded.baseSync, 1);
   head = NEXT;
-  await tick(3);
+  await tick(2);
   assert.equal(stopped(), 1);
   assert.equal(readPr(stateDir, PR).halted, true);
 });
@@ -647,11 +645,35 @@ test('515 SC3: persistent lookup failure keeps the eleven-push stop in force aft
   for (let index = 1; index <= 11; index += 1) {
     head = index.toString(16).padStart(40, '0');
     await tick(index);
-    assert.equal(orders('stop_and_notify').length, 0);
+    assert.equal(orders('stop_and_notify').length, index === 11 ? 1 : 0);
   }
-  await tick(12);
   assert.equal(readPr(stateDir, PR).halted, true);
   assert.match(orders('stop_and_notify')[0].reason, /11 次/);
+});
+
+test('515 SC3: the next push rechecks a prior unknown before counting both repairs', async (t) => {
+  const { stateDir, profile, orders } = setup(t);
+  profile.policies[REPO].guard = { stopAfter: 2 };
+  const latest = 'd'.repeat(40);
+  let head = HEAD;
+  const reads = [];
+  const client = fixtureClient({ listed: [row(7)], get: () => pull(7, { head, checks: [check('unit', 'FAILURE')] }) });
+  client.getCommitParents = async (_repo, sha) => {
+    reads.push(sha);
+    if (sha === NEXT) throw new Error('GitHub unavailable for previous push');
+    return [{ sha: NEXT }];
+  };
+  const tick = (minute) => runSteward({ command: 'tick', client, profile, now: () => at(minute), log: () => {} });
+  await tick(0);
+  head = NEXT;
+  await tick(1);
+  assert.equal(orders('stop_and_notify').length, 0);
+  head = latest;
+  await tick(2);
+  assert.deepEqual(reads, [NEXT, latest, NEXT]);
+  const [previous] = readRounds(stateDir, PR).filter(({ type }) => type === 'push');
+  assert.equal(readMetrics(stateDir).records.find(({ pr }) => pr === PR).observations[previous.id].baseSync, false);
+  assert.match(orders('stop_and_notify')[0].reason, /2 次/);
 });
 
 test('515 SC3: a sync head can stop on already-counted repairs without counting the sync', async (t) => {

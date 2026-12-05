@@ -63,10 +63,10 @@ async function observe(previous, fact, state, push, stopPushes, at, log, client)
     }
     observations[push.id] = { halted, baseSync };
   }
-  // A newer head can arrive before the retry. Recheck older candidates when they can affect stopping.
+  // Retry unresolved pushes before deciding whether the current head should stop.
   for (const candidate of stopPushes) {
     const view = observations[candidate.id];
-    if (candidate.id !== push?.id && view?.baseSync === null) {
+    if (view?.baseSync === null) {
       observations[candidate.id] = { ...view, baseSync: (await detectBaseSync(client, fact, candidate, log)) ?? false };
     }
   }
@@ -126,11 +126,12 @@ export async function guard({ profile, facts, client, dryRun, log = console.erro
           ?? profile.guard?.stopAfter ?? DEFAULT_STOP_AFTER;
         const canReachThreshold = state.classification === '要修' && !state.halted
           && latestPush?.after_head === state.head && pushes.length >= stopAfter;
+        const stopPushes = canReachThreshold && latestPush.id !== pushes.at(-1).id ? [...pushes, latestPush] : pushes;
         let record;
         try {
           const file = guardFile(directory, fact.pr);
           const previous = readJson(file);
-          record = await observe(previous, fact, state, latestPush, canReachThreshold ? pushes : [], at, log, client);
+          record = await observe(previous, fact, state, latestPush, canReachThreshold ? stopPushes : [], at, log, client);
           if (JSON.stringify(record) !== JSON.stringify(previous)) atomicJson(file, record);
         } catch (error) {
           log(`守门：${fact.pr} 度量观察失败：${error.message}`);
@@ -151,7 +152,7 @@ export async function guard({ profile, facts, client, dryRun, log = console.erro
         const repairs = [];
         for (const push of pushes) {
           const baseSync = record ? record.observations[push.id]?.baseSync : await detectBaseSync(client, fact, push, log);
-          if (baseSync === undefined || baseSync === false || (!record && baseSync === null)) repairs.push(push);
+          if (baseSync !== true) repairs.push(push);
         }
         if (repairs.length < stopAfter) return;
         const follower = readFollower(directory, fact.pr);
