@@ -9,7 +9,7 @@ import { readFacts } from './bin/facts.mjs';
 import { loadProfile } from './bin/profile.mjs';
 import { readRounds } from './bin/round-log.mjs';
 import { main, runSteward } from './bin/steward.mjs';
-import { readPr, withPrLock, writePr } from './bin/state.mjs';
+import { prKey, readPr, storageKey, withPrLock, writePr } from './bin/state.mjs';
 import {
   BASE, HEAD, NEXT, REPO, USER, REVIEWER, check, connection, discoveryRows,
   fixtureClient, pull, row, searchRows, thread,
@@ -263,6 +263,34 @@ test('PR locks reject a concurrent writer and release after errors', async (t) =
   await assert.rejects(held, /injected failure/);
   await withPrLock(directory, PR, () => writePr(directory, PR, { classification: '没事' }));
   assert.equal(readPr(directory, PR).classification, '没事');
+});
+
+test('PR locks left by a dead process are taken over; live, foreign and unreadable owners and concurrent takeovers stay locked', async (t) => {
+  const directory = temporary(t);
+  const lock = path.join(directory, 'locks', `${storageKey(prKey(PR))}.lock`);
+  const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+  assert.throws(() => process.kill(deadPid, 0), { code: 'ESRCH' });
+  const holdWith = (content) => {
+    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    fs.writeFileSync(lock, content);
+  };
+
+  holdWith(`${deadPid}\n`);
+  assert.equal(await withPrLock(directory, PR, () => 'taken over'), 'taken over');
+  assert.equal(fs.existsSync(lock), false);
+  assert.deepEqual(fs.readdirSync(path.dirname(lock)), []);
+
+  for (const content of [`${process.ppid}\n`, '', 'not a pid\n', `${deadPid}`]) {
+    holdWith(content);
+    await assert.rejects(withPrLock(directory, PR, () => assert.fail('took a held lock')), /state locked/);
+    assert.equal(fs.readFileSync(lock, 'utf8'), content);
+  }
+
+  holdWith(`${deadPid}\n`);
+  fs.writeFileSync(`${lock}.takeover`, `${process.ppid}\n`);
+  await assert.rejects(withPrLock(directory, PR, () => assert.fail('took over during another takeover')), /state locked/);
+  assert.equal(fs.readFileSync(lock, 'utf8'), `${deadPid}\n`);
+  assert.equal(fs.readFileSync(`${lock}.takeover`, 'utf8'), `${process.ppid}\n`);
 });
 
 test('507 SC2/SC3/SC4/SC7: new and legacy profile fields are handled independently', (t) => {
