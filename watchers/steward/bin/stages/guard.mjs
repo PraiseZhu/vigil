@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { actorKey } from '../discover.mjs';
-import { decideStop, stopCycle } from '../guard-rules.mjs';
+import { DEFAULT_STOP_AFTER, stopCycle } from '../guard-rules.mjs';
 import { readFollower } from '../followers.mjs';
 import { repairPushes } from '../metrics.mjs';
 import { makeOrder, readOrder, writeOrder } from '../outbox.mjs';
@@ -50,16 +50,25 @@ async function detectBaseSync(client, fact, push, log) {
   }
 }
 
-async function observe(previous, fact, state, rounds, at, log, client) {
+async function observe(previous, fact, state, push, stopPushes, at, log, client) {
   const observations = { ...previous?.observations };
-  const push = rounds.findLast(({ type }) => type === 'push');
   if (push?.after_head === fact.head) {
     const existing = observations[push.id];
     const newPush = !existing && previous?.head !== fact.head;
     const halted = existing?.halted ?? (newPush && state.halted);
-    const baseSync = newPush || existing?.baseSync === null ? await detectBaseSync(client, fact, push, log)
-      : existing?.baseSync ?? false;
+    let baseSync = existing?.baseSync ?? false;
+    if (newPush || existing?.baseSync === null) {
+      baseSync = await detectBaseSync(client, fact, push, log);
+      if (baseSync === null && existing?.baseSync === null) baseSync = false;
+    }
     observations[push.id] = { halted, baseSync };
+  }
+  // A newer head can arrive before the retry. Recheck older candidates when they can affect stopping.
+  for (const candidate of stopPushes) {
+    const view = observations[candidate.id];
+    if (candidate.id !== push?.id && view?.baseSync === null) {
+      observations[candidate.id] = { ...view, baseSync: (await detectBaseSync(client, fact, candidate, log)) ?? false };
+    }
   }
   if (push?.after_head === fact.head && push.before_classification === '要修') {
     const existing = previous?.observations?.[push.id];
@@ -111,18 +120,23 @@ export async function guard({ profile, facts, client, dryRun, log = console.erro
         if (!state || state.head !== fact.head || state.classification !== fact.classification) return;
         const at = now().toISOString();
         const rounds = readRounds(directory, fact.pr);
+        const latestPush = rounds.findLast(({ type }) => type === 'push');
+        const { cycle, pushes } = stopCycle(rounds);
+        const stopAfter = profile.policies?.[fact.repo.toLowerCase()]?.guard?.stopAfter
+          ?? profile.guard?.stopAfter ?? DEFAULT_STOP_AFTER;
+        const canReachThreshold = state.classification === '要修' && !state.halted
+          && latestPush?.after_head === state.head && pushes.length >= stopAfter;
         let record;
         try {
           const file = guardFile(directory, fact.pr);
           const previous = readJson(file);
-          record = await observe(previous, fact, state, rounds, at, log, client);
+          record = await observe(previous, fact, state, latestPush, canReachThreshold ? pushes : [], at, log, client);
           if (JSON.stringify(record) !== JSON.stringify(previous)) atomicJson(file, record);
         } catch (error) {
           log(`守门：${fact.pr} 度量观察失败：${error.message}`);
         }
         if (state.halted) return;
-        const { cycle, pushes } = stopCycle(rounds);
-        const heads = new Set(pushes.map(({ after_head }) => after_head));
+        const heads = new Set([...pushes, latestPush].filter(Boolean).map(({ after_head }) => after_head));
         const existingStop = [...heads].some((head) => {
           const { id } = makeOrder({ type: 'stop_and_notify', pr: fact.pr, head, dedupeKey: cycle, reason: '', created_at: at });
           return readOrder(directory, id)?.id === id;
@@ -131,19 +145,19 @@ export async function guard({ profile, facts, client, dryRun, log = console.erro
           writePr(directory, fact.pr, { ...state, halted: true });
           return;
         }
-        const stopAfter = profile.policies?.[fact.repo.toLowerCase()]?.guard?.stopAfter ?? profile.guard?.stopAfter;
-        if (!decideStop({ state, stopAfter, pushes })) return;
+        if (!canReachThreshold) return;
+        const latestSync = record?.observations[latestPush.id]?.baseSync;
+        if (latestPush.id !== pushes.at(-1).id && latestSync !== true) return;
         const repairs = [];
         for (const push of pushes) {
           const baseSync = record ? record.observations[push.id]?.baseSync : await detectBaseSync(client, fact, push, log);
-          if (baseSync === undefined || baseSync === false) repairs.push(push);
+          if (baseSync === undefined || baseSync === false || (!record && baseSync === null)) repairs.push(push);
         }
-        const stop = decideStop({ state, stopAfter, pushes: repairs });
-        if (!stop) return;
+        if (repairs.length < stopAfter) return;
         const follower = readFollower(directory, fact.pr);
         const order = makeOrder({ type: 'stop_and_notify', pr: fact.pr, head: fact.head, dedupeKey: cycle,
-          reason: `已修复推送 ${stop.count} 次，仍要修`, created_at: at, payload: {
-            push_id: stop.pushId, target: follower ? {
+          reason: `已修复推送 ${repairs.length} 次，仍要修`, created_at: at, payload: {
+            push_id: repairs.at(-1).id, target: follower ? {
               device: follower.device ?? null, session: follower.session ?? null,
               kind: follower.kind, takeover: follower.takeover === true,
             } : null,

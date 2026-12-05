@@ -96,3 +96,4 @@ node watchers/steward/bin/steward-metrics.mjs \
 - 旧版 `pushedDurationMinutes` 只算修复推送，从派出到记录结果。新版 M1 从进入「要修」到观察到推送，旧版起点更晚。旧版 `durationMinutes`、`pushedWithLaterResultRatio` 仍可用于历史查询，对比使用 `pushedWithLaterPushRatio`。
 - `--github` 用旧结果保存的必需检查名称查询推送前后的提交，按总管配置里的基建故障规则判定改红。旧结果中来自告警接口的代码扫描条目不属于提交检查。每个仓的同一提交只查一次，每次运行最多查询 2000 个提交。缺失、未完成或读失败的证据记为未知，改红率分母只计已知样本。
 - 新版观察从带有基础分支父提交的合并提交识别同步推送，并记下发现推送时是否已停手。`excluded` 单列两类推送，同一条可同时计入两列。M1、M2、M3、M4 和 `pushes` 只计修复推送。老观察缺少字段时按 `false` 读取。
+- 基础分支同步证据首次读取失败时，守门等下一次核对再计数。重试仍失败时按修复推送计数，让停手上限在 GitHub 读取故障时仍然生效。

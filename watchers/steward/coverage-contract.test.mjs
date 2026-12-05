@@ -637,6 +637,51 @@ test('515 SC3: unavailable merge evidence does not stop a PR on a base sync push
   assert.equal(readPr(stateDir, PR).halted, true);
 });
 
+test('515 SC3: persistent lookup failure keeps the eleven-push stop in force after a retry', async (t) => {
+  const { stateDir, profile, orders } = setup(t);
+  let head = HEAD;
+  const client = fixtureClient({ listed: [row(7)], get: () => pull(7, { head, checks: [check('unit', 'FAILURE')] }) });
+  client.getCommitParents = async () => { throw new Error('GitHub unavailable'); };
+  const tick = (minute) => runSteward({ command: 'tick', client, profile, now: () => at(minute), log: () => {} });
+  await tick(0);
+  for (let index = 1; index <= 11; index += 1) {
+    head = index.toString(16).padStart(40, '0');
+    await tick(index);
+    assert.equal(orders('stop_and_notify').length, 0);
+  }
+  await tick(12);
+  assert.equal(readPr(stateDir, PR).halted, true);
+  assert.match(orders('stop_and_notify')[0].reason, /11 次/);
+});
+
+test('515 SC3: a sync head can stop on already-counted repairs without counting the sync', async (t) => {
+  const { stateDir, profile, orders } = setup(t);
+  profile.policies[REPO].guard = { stopAfter: 1 };
+  let head = HEAD;
+  let conclusion = 'FAILURE';
+  const synced = 'd'.repeat(40);
+  const client = fixtureClient({ listed: [row(7)], get: () => pull(7, {
+    head, checks: [check('unit', conclusion, conclusion ? {} : { status: 'IN_PROGRESS' })],
+  }) });
+  client.getCommitParents = async (_repo, sha) => (sha === synced ? [NEXT, BASE] : [HEAD]).map((sha) => ({ sha }));
+  const tick = (minute) => runSteward({ command: 'tick', client, profile, now: () => at(minute), log: () => {} });
+  await tick(0);
+  head = NEXT;
+  conclusion = null;
+  await tick(1);
+  assert.equal(readPr(stateDir, PR).classification, '等待中');
+  assert.equal(orders('stop_and_notify').length, 0);
+  head = synced;
+  conclusion = 'FAILURE';
+  await tick(2);
+  const [repair] = readRounds(stateDir, PR).filter(({ type }) => type === 'push');
+  const [stop] = orders('stop_and_notify');
+  assert.equal(stop.head, synced);
+  assert.equal(stop.payload.push_id, repair.id);
+  assert.match(stop.reason, /1 次/);
+  assert.equal(readPr(stateDir, PR).halted, true);
+});
+
 test('507 SC8: metrics retain delayed check results, reviewer confirmation and reopened threads', async (t) => {
   const { stateDir, profile } = setup(t);
   profile.policies[REPO].trustedReviewers = ['app/example-reviewer'];

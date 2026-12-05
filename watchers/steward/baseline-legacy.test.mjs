@@ -76,7 +76,7 @@ test('515 SC2: GitHub evidence counts only completed, known required results', a
   assert.equal(code, 0);
   const [{ red, unknownRed, redRate, githubReadFailures, githubReadLimitReached }] = output;
   assert.deepEqual({ red, unknownRed, redRate, githubReadFailures, githubReadLimitReached },
-    { red: 1, unknownRed: 5, redRate: 0.5, githubReadFailures: 1, githubReadLimitReached: false });
+    { red: 2, unknownRed: 4, redRate: 2 / 3, githubReadFailures: 1, githubReadLimitReached: false });
   assert.deepEqual(reads, [1, 8, 3, 4, 5, 6, 7].map(head));
 });
 
@@ -110,9 +110,12 @@ test('515 SC2: synthetic scanning rows and failed source-check annotations do no
     [head(1)]: [required('unit', 'passed'), required('build', 'failed', null)],
     [head(2)]: [required('unit', 'failed'), required('build', 'passed')],
     [head(3)]: [required('unit', 'failed', null), required('build', 'passed')],
+    [head(4)]: [required('unit', 'failed'), required('build', 'failed', null)],
+    [head(5)]: [required('unit', 'passed'), required('build', 'failed', null)],
+    [head(6)]: [required('unit', 'failed')],
   };
-  const { red, unknownRed, redRate } = await calculateBaseline([result, { ...result, head: head(3) }], {
+  const { red, unknownRed, redRate } = await calculateBaseline([2, 3, 4, 5, 6].map((index) => ({ ...result, head: head(index) })), {
     since: '2026-01-01', readChecks: (_repo, sha) => checks[sha],
   });
-  assert.deepEqual({ red, unknownRed, redRate }, { red: 1, unknownRed: 1, redRate: 1 });
+  assert.deepEqual({ red, unknownRed, redRate }, { red: 3, unknownRed: 1, redRate: 0.75 });
 });

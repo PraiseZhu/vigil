@@ -6,8 +6,18 @@ function checkKey(check) {
   return JSON.stringify([check.name, check.appId ?? null]);
 }
 
-const failed = (check) => check.required !== false && check.result === 'failed' && check.infra !== true;
+const failed = (check) => check.required !== false && check.result === 'failed'
+  && check.infra !== true && check.infra !== null;
 const passed = (check) => check.required !== false && check.result === 'passed';
+
+export function pushRed(before, after, { incomplete = false } = {}) {
+  const previouslyPassing = new Set((before ?? []).filter(passed).map(checkKey));
+  const checks = after ?? [];
+  if (checks.some((check) => failed(check) && previouslyPassing.has(checkKey(check)))) return true;
+  const pending = checks.some((check) => check.required !== false && (check.result === 'running'
+    || (check.result === 'failed' && check.infra === null && previouslyPassing.has(checkKey(check)))));
+  return !before || !after || incomplete || pending ? null : false;
+}
 
 export function repairPushes(rounds, observations = {}) {
   return rounds.filter(({ type, before_classification }) => type === 'push' && before_classification === '要修')
@@ -16,12 +26,9 @@ export function repairPushes(rounds, observations = {}) {
       const before = push.before_required_checks;
       const after = observation?.checks ?? push.after_required_checks;
       const checks = after ?? [];
-      const previouslyPassing = new Set((before ?? []).filter(passed).map(checkKey));
-      const red = observation?.red === true || checks.some((check) => failed(check) && previouslyPassing.has(checkKey(check)));
-      const incomplete = !before || !after || checks.some((check) => check.required !== false && check.result === 'running');
       return {
         at: push.at, enteredAt: observation?.enteredAt ?? null,
-        red: red || (incomplete ? null : false),
+        red: observation?.red === true || pushRed(before, after),
         failedChecks: checks.filter(failed).map(checkKey),
         threads: observation?.threads ?? [],
         confirmedThreads: observation?.confirmedThreads ?? [],

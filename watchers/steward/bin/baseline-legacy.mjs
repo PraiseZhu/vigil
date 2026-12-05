@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createGithubClient } from './github.mjs';
-import { distribution, files, minutesBetween, parseFlags, repairPushes, timeWindow } from './metrics.mjs';
+import { distribution, files, minutesBetween, parseFlags, pushRed, timeWindow } from './metrics.mjs';
 import { loadProfile, REPO } from './profile.mjs';
 
 const SHA = /^[a-f0-9]{40}$/i;
@@ -115,14 +115,9 @@ async function addRedMetrics(baseline, pushes, readChecks, maxReads) {
     const after = (await read(repo, afterHead))?.filter(({ name }) => required.has(name));
     const complete = (checks) => checks && checks.every(({ result }) => result !== 'unknown')
       && [...required].every((name) => checks.some((check) => check.name === name));
-    if (!complete(before) || !complete(after) || after.some(({ result, infra }) => result === 'running' || infra === null)) {
-      unknownRed += 1;
-      continue;
-    }
-    const [push] = repairPushes([{
-      type: 'push', before_classification: '要修', before_required_checks: before, after_required_checks: after,
-    }]);
-    if (push.red) red += 1;
+    const verdict = pushRed(before, after, { incomplete: !complete(before) || !complete(after) });
+    if (verdict === true) red += 1;
+    if (verdict === null) unknownRed += 1;
   }
   const known = baseline.pushed - unknownRed;
   return { ...baseline, red, unknownRed, redRate: known ? red / known : null, githubReadFailures, githubReadLimitReached };
