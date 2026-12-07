@@ -119,3 +119,35 @@ test('515 SC2: synthetic scanning rows and failed source-check annotations do no
   });
   assert.deepEqual({ red, unknownRed, redRate }, { red: 3, unknownRed: 1, redRate: 0.75 });
 });
+
+test('519 SC4: baseline-legacy --github rejects duplicate --github and preserves output shape', async (t) => {
+  const { directory } = fixture(t);
+  const resultDir = path.join(directory, 'results');
+  fs.mkdirSync(resultDir);
+  fs.writeFileSync(path.join(resultDir, '1.json'), JSON.stringify({
+    kind: 'mivo-repair-result', pushed: true, repo: 'example-org/example-repo', number: 1,
+    observedAt: at(10), dispatchId: `live-1-${at(0)}`, sourceHead: head(1), head: head(2), status: 'waiting-ci',
+    ci: { requiredChecks: [{ name: 'unit' }] },
+  }));
+  const errors = [];
+  assert.equal(await main(['--state', directory, '--since', '2026-01-01', '--github', '--github'], {
+    log: (msg) => errors.push(msg),
+  }), 1);
+  assert.match(errors[0], /重复参数：--github/);
+
+  const output = [];
+  const code = await main(['--state', directory, '--since', '2026-01-01', '--until', '2026-01-01', '--github'], {
+    output: (line) => output.push(JSON.parse(line)),
+    readChecks: async (_repo, sha) => [required('unit', sha === head(2) ? 'failed' : 'passed')],
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(output[0], {
+    results: 1, pushed: 1, statuses: { 'waiting-ci': 1 },
+    durationMinutes: { samples: 1, p50: 10, p75: 10, p90: 10, p95: 10 },
+    pushedDurationMinutes: { samples: 1, p50: 10, p75: 10, p90: 10, p95: 10 },
+    unparsed: 0, unknownObservedAt: 0,
+    pushedWithLaterResultRatio: 0, pushedWithLaterPushRatio: 0, pushedWithUnknownPr: 0, maxResultsPerPr: 1,
+    red: 1, unknownRed: 0, redRate: 1, githubReadFailures: 0, githubReadLimitReached: false,
+    window: { since: '2026-01-01', until: '2026-01-01' },
+  });
+});
