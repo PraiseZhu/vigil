@@ -89,11 +89,12 @@ node watchers/steward/bin/baseline-legacy.mjs \
   --state "$LEGACY_STATE_DIR" --since "$LEGACY_SINCE" --until "$LEGACY_UNTIL" --github > "$BASELINE_JSON"
 node watchers/steward/bin/steward-metrics.mjs \
   --repo "$METRICS_REPO" --since "$CURRENT_SINCE" --until "$CURRENT_UNTIL" \
-  --baseline "$BASELINE_JSON" --legacy-label '旧巡检' --current-label '新巡检' > "$COMPARISON_MD"
+  --github --baseline "$BASELINE_JSON" --legacy-label '旧巡检' --current-label '新巡检' > "$COMPARISON_MD"
 ```
 
 - 两段时段分别填写。日期形式的 `--until` 包含 UTC 当天。新版 `--repo` 选取与旧版状态目录同一仓的记录，报告沿用传入的显示名。
 - 旧版 `pushedDurationMinutes` 只算修复推送，从派出到记录结果。新版 M1 从进入「要修」到观察到推送，旧版起点更晚。旧版 `durationMinutes`、`pushedWithLaterResultRatio` 仍可用于历史查询，对比使用 `pushedWithLaterPushRatio`。
-- `--github` 用旧结果保存的必需检查名称查询推送前后的提交，按总管配置里的基建故障规则判定改红。旧结果中来自告警接口的代码扫描条目不属于提交检查。每个仓的同一提交只查一次，每次运行最多查询 2000 个提交。缺失、未完成或读失败的证据记为未知，改红率分母只计已知样本。
+- 两边命令带 `--github` 时采用同一种改红率读法：按推送前、推送后两个提交在 GitHub 上的最终检查结果判定（旧版取 `sourceHead` 与 `remoteHead || head`，排除代码扫描告警条目；新版取 `before_head` 与 `after_head`，必需检查名单取推送前记下的必需检查并排除非必需项），并套用总管配置里的基建故障规则。每个仓的同一提交只查一次，每次运行最多查询 2000 个提交。缺失、未完成、名单为空或读失败的证据记为未知，改红率分母只计已知样本。
+- `steward-metrics.mjs --github` 用最终结果读法输出 `M3`、`M3Unknown`，并附加实时快照读法的 `M3Live`、`M3LiveUnknown` 及 `githubReadFailures`、`githubReadLimitReached`；带 `--baseline` 时，报告写明两边读法，并另列实时快照改红率标「仅供参考」（不参与达标判断）。不带 `--github` 时不读 GitHub，输出保持只读实时快照。
 - 新版观察从带有基础分支父提交的合并提交识别同步推送，并记下发现推送时是否已停手。`excluded` 单列两类推送，同一条可同时计入两列。M1、M2、M3、M4 和 `pushes` 只计修复推送。老观察缺少字段时按 `false` 读取。
 - 推送数达到候选停手阈值时，守门先补查本周期内尚未确认的同步推送。重试仍失败的推送计入修复次数，让停手上限在 GitHub 读取故障时仍然生效。
