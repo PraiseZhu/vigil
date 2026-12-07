@@ -2,11 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createGithubClient } from './github.mjs';
-import { distribution, files, minutesBetween, parseFlags, pushRed, timeWindow } from './metrics.mjs';
-import { loadProfile, REPO } from './profile.mjs';
-
-const SHA = /^[a-f0-9]{40}$/i;
-const MAX_GITHUB_READS = 2000;
+import {
+  distribution, files, judgeGithubRed, MAX_GITHUB_READS, minutesBetween, parseFlags, timeWindow,
+} from './metrics.mjs';
+import { loadProfile } from './profile.mjs';
 
 function dispatchTime(dispatchId) {
   if (typeof dispatchId !== 'string') return null;
@@ -75,70 +74,36 @@ export function calculateBaseline(results, { since, until, readChecks, maxReads 
 }
 
 async function addRedMetrics(baseline, pushes, readChecks, maxReads) {
-  const cache = new Map();
-  let githubReadFailures = 0;
-  let githubReadLimitReached = false;
-  async function read(repo, sha) {
-    const key = `${repo.toLowerCase()}@${sha.toLowerCase()}`;
-    if (cache.has(key)) return cache.get(key);
-    if (cache.size >= maxReads) {
-      githubReadLimitReached = true;
-      return null;
-    }
-    const pending = Promise.resolve().then(async () => {
-      const checks = await readChecks(repo, sha);
-      if (!Array.isArray(checks)) throw new Error('GitHub checks unavailable');
-      return checks;
-    }).catch(() => {
-      githubReadFailures += 1;
-      return null;
-    });
-    cache.set(key, pending);
-    return pending;
-  }
-
-  let red = 0;
-  let unknownRed = 0;
-  for (const { repo, sourceHead, remoteHead, head, ci } of pushes) {
-    const afterHead = remoteHead || head;
+  const items = pushes.map(({ repo, sourceHead, remoteHead, head, ci }) => {
     // The legacy policy appends an alerts API result, which isn't a commit check.
     const names = Array.isArray(ci?.requiredChecks)
       ? ci.requiredChecks.filter((item) => item?.kind !== 'code-scanning') : null;
-    if (typeof repo !== 'string' || !REPO.test(repo) ||
-      typeof sourceHead !== 'string' || !SHA.test(sourceHead) || typeof afterHead !== 'string' || !SHA.test(afterHead) ||
-      !Array.isArray(names) || !names.length || names.some((item) => typeof item?.name !== 'string' || !item.name)) {
-      unknownRed += 1;
-      continue;
-    }
-    const required = new Set(names.map(({ name }) => name));
-    const before = (await read(repo, sourceHead))?.filter(({ name }) => required.has(name));
-    const after = (await read(repo, afterHead))?.filter(({ name }) => required.has(name));
-    const complete = (checks) => checks && checks.every(({ result }) => result !== 'unknown')
-      && [...required].every((name) => checks.some((check) => check.name === name));
-    const verdict = pushRed(before, after, { incomplete: !complete(before) || !complete(after) });
-    if (verdict === true) red += 1;
-    if (verdict === null) unknownRed += 1;
-  }
+    const requiredChecks = Array.isArray(names)
+      && names.every((item) => typeof item?.name === 'string' && item.name)
+      ? names.map(({ name }) => name) : null;
+    return { repo, beforeHead: sourceHead, afterHead: remoteHead || head, requiredChecks };
+  });
+  const { verdicts, githubReadFailures, githubReadLimitReached } = await judgeGithubRed(items, { readChecks, maxReads });
+  const red = verdicts.filter((verdict) => verdict === true).length;
+  const unknownRed = verdicts.filter((verdict) => verdict === null).length;
   const known = baseline.pushed - unknownRed;
   return { ...baseline, red, unknownRed, redRate: known ? red / known : null, githubReadFailures, githubReadLimitReached };
 }
 
 export async function main(args, { env = process.env, readChecks, output = console.log, log = console.error } = {}) {
   try {
-    const github = args.includes('--github');
-    const flags = parseFlags(args.filter((arg) => arg !== '--github'), ['state', 'since', 'until']);
-    if (args.filter((arg) => arg === '--github').length > 1) throw new Error('重复参数：--github');
+    const flags = parseFlags(args, ['state', 'since', 'until'], ['github']);
     if (!flags.state) throw new Error('必须提供 --state <老盯梢状态目录>');
     timeWindow(flags.since, flags.until);
     const resultsDir = path.join(flags.state, 'results');
     if (!fs.statSync(resultsDir).isDirectory()) throw new Error('results 不是目录');
     const results = files(resultsDir, /\.json$/).map((file) => JSON.parse(fs.readFileSync(file, 'utf8')));
-    if (github && !readChecks) {
+    if (flags.github && !readChecks) {
       const profile = loadProfile({ env, log });
       const client = createGithubClient(profile.github, { env });
       readChecks = (repo, sha) => client.getCommitChecks(repo, sha, profile.policies[repo.toLowerCase()]);
     }
-    const baseline = await calculateBaseline(results, { ...flags, readChecks: github ? readChecks : undefined });
+    const baseline = await calculateBaseline(results, { ...flags, readChecks: flags.github ? readChecks : undefined });
     output(JSON.stringify({ ...baseline, window: { since: flags.since, until: flags.until ?? null } }));
     return 0;
   } catch (error) {

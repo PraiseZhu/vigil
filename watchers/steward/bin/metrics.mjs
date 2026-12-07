@@ -1,6 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readOrders, readReceipt } from './outbox.mjs';
+import { REPO } from './profile.mjs';
+
+const SHA = /^[a-f0-9]{40}$/i;
+export const MAX_GITHUB_READS = 2000;
+
+export function pushKey(pr, id) {
+  return JSON.stringify([pr, id]);
+}
 
 function checkKey(check) {
   return JSON.stringify([check.name, check.appId ?? null]);
@@ -19,6 +27,49 @@ export function pushRed(before, after, { incomplete = false } = {}) {
   return !before || !after || incomplete || pending ? null : false;
 }
 
+export async function judgeGithubRed(pushes, { readChecks, maxReads = MAX_GITHUB_READS }) {
+  const cache = new Map();
+  let githubReadFailures = 0;
+  let githubReadLimitReached = false;
+  async function read(repo, sha) {
+    const key = `${repo.toLowerCase()}@${sha.toLowerCase()}`;
+    if (cache.has(key)) return cache.get(key);
+    if (cache.size >= maxReads) {
+      githubReadLimitReached = true;
+      return null;
+    }
+    const pending = Promise.resolve().then(async () => {
+      const checks = await readChecks(repo, sha);
+      if (!Array.isArray(checks)) throw new Error('GitHub checks unavailable');
+      return checks;
+    }).catch(() => {
+      githubReadFailures += 1;
+      return null;
+    });
+    cache.set(key, pending);
+    return pending;
+  }
+
+  const verdicts = [];
+  for (const { repo, beforeHead, afterHead, requiredChecks } of pushes) {
+    if (typeof repo !== 'string' || !REPO.test(repo)
+      || typeof beforeHead !== 'string' || !SHA.test(beforeHead)
+      || typeof afterHead !== 'string' || !SHA.test(afterHead)
+      || !Array.isArray(requiredChecks) || !requiredChecks.length
+      || requiredChecks.some((name) => typeof name !== 'string' || !name)) {
+      verdicts.push(null);
+      continue;
+    }
+    const required = new Set(requiredChecks);
+    const before = (await read(repo, beforeHead))?.filter(({ name }) => required.has(name));
+    const after = (await read(repo, afterHead))?.filter(({ name }) => required.has(name));
+    const complete = (checks) => checks && checks.every(({ result }) => result !== 'unknown')
+      && [...required].every((name) => checks.some((check) => check.name === name));
+    verdicts.push(pushRed(before, after, { incomplete: !complete(before) || !complete(after) }));
+  }
+  return { verdicts, githubReadFailures, githubReadLimitReached };
+}
+
 export function repairPushes(rounds, observations = {}) {
   return rounds.filter(({ type, before_classification }) => type === 'push' && before_classification === '要修')
     .map((push) => {
@@ -27,6 +78,7 @@ export function repairPushes(rounds, observations = {}) {
       const after = observation?.checks ?? push.after_required_checks;
       const checks = after ?? [];
       return {
+        id: push.id,
         at: push.at, enteredAt: observation?.enteredAt ?? null,
         red: observation?.red === true || pushRed(before, after),
         failedChecks: checks.filter(failed).map(checkKey),
@@ -35,6 +87,39 @@ export function repairPushes(rounds, observations = {}) {
         reopenedThreads: observation?.reopenedThreads ?? [],
       };
     });
+}
+
+function requiredCheckNames(checks) {
+  if (!Array.isArray(checks)) return null;
+  const required = checks.filter((item) => item?.required !== false);
+  return required.every((item) => typeof item?.name === 'string' && item.name)
+    ? required.map(({ name }) => name)
+    : null;
+}
+
+export function repairPushTargets({ rounds, records = [] }, { since, until, repo }) {
+  const inWindow = timeWindow(since, until);
+  const matches = (pr) => !repo || pr.split('#')[0] === repo.toLowerCase();
+  const logs = Map.groupBy(rounds.filter(({ pr }) => matches(pr)), ({ pr }) => pr);
+  const observed = new Map(records.map((record) => [record.pr, record]));
+  const targets = [];
+  for (const [pr, log] of logs) {
+    const observations = observed.get(pr)?.observations ?? {};
+    for (const push of log) {
+      if (push.type !== 'push' || push.before_classification !== '要修') continue;
+      const observation = observations[push.id];
+      if (observation?.halted === true || observation?.baseSync === true) continue;
+      if (!inWindow(push.at)) continue;
+      targets.push({
+        key: pushKey(pr, push.id),
+        repo: pr.split('#')[0],
+        beforeHead: push.before_head,
+        afterHead: push.after_head,
+        requiredChecks: requiredCheckNames(push.before_required_checks),
+      });
+    }
+  }
+  return targets;
 }
 
 function recurred(previous, current) {
@@ -54,16 +139,22 @@ export function files(directory, pattern) {
   }
 }
 
-export function parseFlags(args, allowed) {
+export function parseFlags(args, allowed, booleans = []) {
   const flags = {};
-  for (let index = 0; index < args.length; index += 2) {
+  for (let index = 0; index < args.length; index += 1) {
     const flag = args[index];
     const name = flag.startsWith('--') ? flag.slice(2) : '';
+    if (booleans.includes(name)) {
+      if (Object.hasOwn(flags, name)) throw new Error(`重复参数：${flag}`);
+      flags[name] = true;
+      continue;
+    }
     const value = args[index + 1];
     if (!allowed.includes(name) || Object.hasOwn(flags, name) || !value || value.startsWith('--')) {
       throw new Error(`非法或缺值参数：${flag}`);
     }
     flags[name] = value;
+    index += 1;
   }
   return flags;
 }
@@ -106,7 +197,14 @@ function counts(values) {
   return Object.fromEntries(totals);
 }
 
-export function calculateMetrics({ rounds, records = [], orders = [], receipts = {} }, { since, until, repo }) {
+function externalVerdict(verdicts, key) {
+  const verdict = verdicts instanceof Map
+    ? verdicts.get(key)
+    : (verdicts && Object.hasOwn(verdicts, key) ? verdicts[key] : null);
+  return verdict === true || verdict === false ? verdict : null;
+}
+
+export function calculateMetrics({ rounds, records = [], orders = [], receipts = {} }, { since, until, repo, githubRed }) {
   const inWindow = timeWindow(since, until);
   const matches = (pr) => !repo || pr.split('#')[0] === repo.toLowerCase();
   const logs = Map.groupBy(rounds.filter(({ pr }) => matches(pr)), ({ pr }) => pr);
@@ -116,6 +214,8 @@ export function calculateMetrics({ rounds, records = [], orders = [], receipts =
   let repeated = 0;
   let red = 0;
   let unknownRed = 0;
+  let liveRed = 0;
+  let liveUnknownRed = 0;
   let recurrences = 0;
   const excluded = { halted: 0, baseSync: 0 };
   for (const [pr, log] of logs) {
@@ -137,8 +237,11 @@ export function calculateMetrics({ rounds, records = [], orders = [], receipts =
     repeated += Math.max(windowPushes.length - 1, 0);
     for (const [index, push] of pushes.entries()) {
       if (!inWindow(push.at)) continue;
-      if (push.red) red += 1;
-      if (push.red === null) unknownRed += 1;
+      if (push.red) liveRed += 1;
+      if (push.red === null) liveUnknownRed += 1;
+      const finalRed = githubRed ? externalVerdict(githubRed.verdicts, pushKey(pr, push.id)) : push.red;
+      if (finalRed) red += 1;
+      if (finalRed === null) unknownRed += 1;
       if (recurred(pushes[index - 1], push)) recurrences += 1;
       const duration = minutesBetween(push.enteredAt, push.at);
       if (duration !== null) durations.push(duration);
@@ -167,6 +270,12 @@ export function calculateMetrics({ rounds, records = [], orders = [], receipts =
     M2: total ? repeated / total : null,
     M3: total > unknownRed ? red / (total - unknownRed) : null,
     M3Unknown: unknownRed,
+    ...(githubRed ? {
+      M3Live: total > liveUnknownRed ? liveRed / (total - liveUnknownRed) : null,
+      M3LiveUnknown: liveUnknownRed,
+      githubReadFailures: githubRed.githubReadFailures ?? 0,
+      githubReadLimitReached: Boolean(githubRed.githubReadLimitReached),
+    } : {}),
     M4: recurrences,
     M5: {
       chores: counts(rounds.filter(({ type, pr, at }) => type === 'chore' && matches(pr) && inWindow(at))
