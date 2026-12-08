@@ -18,7 +18,7 @@
 
 ## 2. 提交触发机制（手动）
 
-**唯一触发方式**：用户喊触发词 → `commit-projects` skill 批量扫所有 `Project*/` 提交。
+**唯一触发方式**：用户喊「提交代码 github」走 `commit-github` skill，或按本仓 PR 流程提交。
 
 **触发词**：`提交代码`、`提交项目`、`提交所有项目`、`commit`、`git commit`
 
@@ -49,7 +49,7 @@
 示例：
 - `feat: 添加用户认证模块`
 - `fix: 修复登录后 token 失效问题`
-- `chore: 手动提交 2026-04-18 14:30`（commit-projects skill 默认）
+- `chore: 手动提交 2026-04-18 14:30`（批量提交脚本默认）
 
 ## 5. 分支策略
 
@@ -86,7 +86,7 @@
 
 ## 9. safe-commit 三道闸
 
-`commit-projects` skill 调用 `~/.claude/scripts/lib/git-safe-commit.sh`，自动：
+`commit-github` 与批量提交脚本均调用 `~/.claude/scripts/lib/git-safe-commit.sh`，自动：
 
 1. **文件名排除**：跳过 `.env*` / `*.key` / `credentials*` / `*secret*` / `*.token.json` / `.auth.json`
 2. **内容 secret 扫描**：grep 高熵模式（OpenAI/GitHub/AWS/JWT/RSA private key 等）— 命中即整个项目跳过
@@ -103,7 +103,7 @@
 
 ## 11. EOD 行为说明
 
-EOD 流程（`workday-eod` skill）**不会自动 commit 本项目**。EOD 仅做：
+每日跨机同步（`m4-pro`「工作台同步管家」）**不会自动 commit 本项目**（旧 `workday-eod` 已退役）。它仅做：
 - 工作区清理（清缓存、调试文件）
 - Checkpoint 生成（写到 `~/.claude/history/checkpoints/`）
 - 日报、审计、知识收割
