@@ -2072,7 +2072,7 @@ export function secondOpinionNote(reason) {
   return [
     '【先裁决再继续】上一轮修复会话以下面的原因停手（blocked），盯梢没有通知人，先把同一批反馈交还一次：',
     `> ${noticeReason(reason)}`,
-    '本轮第一步：按 routing.json 的 adjudicate 档开一个只读裁决 Worker，把这段原因、任务反馈和你核实到的现状交给它，只问一件事——这个原因是否真的需要人来解决。',
+    '本轮第一步：用 Cindy 智能路由 model_group="praise-decide" 开一个只读裁决 Worker（purpose:"adjudicate"，不手填 model / provider_id / agent_device_id），把这段原因、任务反馈和你核实到的现状交给它，只问一件事——这个原因是否真的需要人来解决。',
     '裁决认为可以继续（给了可行的做法，或原因已不成立）：按它的做法修完并正常收口。裁决认为确实需要人，或裁决 Worker 开不出来：再次调用 helper blocked，--reason 以「裁决确认需要人：」开头，写清需要人做的那一件事。同一提交上这是最后一次交还，第二次停手会直接通知人。',
     '把这个裁决 Worker 记进 SC JSON 的 workers（purpose:"adjudicate"）。',
   ].join('\n');

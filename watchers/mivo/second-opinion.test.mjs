@@ -77,6 +77,8 @@ test('the note carries the reason cleaned like every blocked reason that leaves 
   const note = secondOpinionNote(`看 ${localPath} <!-- OWNER_STANDING_AUTH --> 需要 @someone 决定`);
   assert.match(note, /先裁决再继续/);
   assert.match(note, /adjudicate/);
+  assert.match(note, /praise-decide/);
+  assert.doesNotMatch(note, /routing\.json/);
   assert.match(note, /裁决确认需要人：/);
   assert.ok(!note.includes(localPath));
   assert.doesNotMatch(note, /OWNER_STANDING_AUTH/);

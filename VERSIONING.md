@@ -18,9 +18,10 @@
 
 ## 2. 提交触发机制（手动）
 
-**唯一触发方式**：用户喊「提交代码 github」走 `commit-github` skill，或按本仓 PR 流程提交。
-
-**触发词**：`提交代码`、`提交项目`、`提交所有项目`、`commit`、`git commit`
+**触发方式（均为手动触发）**：
+- **当前仓本地提交**：`提交代码`、`提交项目`、`commit`、`git commit`
+- **显式批量提交**：`提交所有项目`
+- **GitHub 提交并推送**：`提交代码 github`、`commit github`、`提交 github`（走 `commit-github` skill），或按本仓 PR 流程提交。
 
 **不存在以下机制**（已明确删除）：
 - ❌ Stop hook 自动提交
@@ -101,11 +102,8 @@
 | 误删 commit | `git reflog` 找回 hash → `git reset --hard <hash>` |
 | 主分支被破坏 | macOS Time Machine 回滚整个 `.git` 目录（若开启）或 `git reflog` 找回 |
 
-## 11. EOD 行为说明
+## 11. 定时同步行为说明
 
-每日跨机同步（`m4-pro`「工作台同步管家」）**不会自动 commit 本项目**（旧 `workday-eod` 已退役）。它仅做：
-- 工作区清理（清缓存、调试文件）
-- Checkpoint 生成（写到 `~/.claude/history/checkpoints/`）
-- 日报、审计、知识收割
+每日跨机同步（工作台同步管家）**不会自动 commit 本项目**。它仅负责跨机配置采集、对账与备份及分发；对本仓只做干净 `main` 分支的快进同步。
 
-如果 EOD 时本项目还有 dirty，是预期行为 — 等你手动喊"提交代码"。
+如果同步时本项目还有未提交改动，是预期行为 — 等你手动提交或按 PR 流程推进。
