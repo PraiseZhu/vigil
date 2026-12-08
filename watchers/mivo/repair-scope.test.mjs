@@ -760,7 +760,7 @@ test('W-3 finalize accepts omitted or empty workers with skip evidence', async (
       id: 'SC-thread:P2', status: 'no-change', feedbackKeys: ['thread:P2'],
       evidence: [
         'thread does not require a code change',
-        'review skipped: missing-routing; routing.json not present; local review worker was not started; required CI and server review still apply',
+        'review skipped: missing-routing; smart route praise-review unavailable; local review worker was not started; required CI and server review still apply',
         'e2e skipped: no-tool; start_team was not repeated; local e2e worker was not started',
         'adjudicate-skipped: no-tool; no adjudicate worker could be opened',
       ],

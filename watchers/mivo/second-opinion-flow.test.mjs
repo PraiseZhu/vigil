@@ -90,6 +90,8 @@ test('helper to watcher: the first external block is handed back with its reason
   assert.equal(w.sent.length, 1, 'the same feedback goes out again');
   const message = JSON.stringify(w.sent[0]);
   assert.match(message, /先裁决再继续/);
+  assert.match(message, /praise-decide/);
+  assert.doesNotMatch(message, /routing\.json/);
   assert.ok(message.includes('另一个仓库'), 'the handed-back round is told why the last one stopped');
   assert.deepEqual(pendingEvents(w.HOME).filter((event) => event.kind === 'blocked-escalate'), []);
 

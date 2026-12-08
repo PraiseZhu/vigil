@@ -885,7 +885,7 @@ export function assertDisputesAdjudicated({ scs, workers, task, fixedAfterReview
     const skipped = sc.evidence.some((line) => line.trim().startsWith(ADJUDICATE_SKIPPED));
     if (!structured) {
       if (ruled || skipped) continue;
-      fail(`[ADJUDICATE_REQUIRED] ${sc.id} closes P0/P1/P2 review feedback (${disputed.join(', ')}) as no-change without an adjudicate worker; open one from routing.json adjudicate, or add an evidence line starting with "${ADJUDICATE_SKIPPED}" stating why none could be opened`);
+      fail(`[ADJUDICATE_REQUIRED] ${sc.id} closes P0/P1/P2 review feedback (${disputed.join(', ')}) as no-change without an adjudicate worker; open one with smart route model_group="praise-decide", or add an evidence line starting with "${ADJUDICATE_SKIPPED}" stating why none could be opened`);
     }
     for (const key of disputed) {
       const ruling = rulings.get(key);
