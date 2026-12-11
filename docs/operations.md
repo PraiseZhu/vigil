@@ -266,7 +266,7 @@ git -C <配置插件仓> show <backupRef>:<file>
      3. **跟进激活**：≤ 0.5 分钟（伙伴同轮 `schedule_list` 去重后直接 `schedule_create` 绑定新会话）；
      4. **伙伴核实回 `created`**：≤ 0.5 分钟（伙伴同轮 `schedule_get` 回读确认 `active`、写 `steward-ack.mjs --result created` 并删除辅助闹钟）。
      到点后合计 ≤ 3.0 分钟，确认离线后最坏在第 **18.0 分钟**（≤ 第 19.0 分钟，留至少 1 分钟余量）完成接管；同电脑多个 PR 同时接管时同轮并行处理，互不拖慢；15 分钟内恢复在线则取消接管。
-   - **伙伴辅助闹钟规则**：伙伴自己创建的到点复核等一次性辅助闹钟（`recurring: false`，绑定伙伴会话），其名称、提示词、前置检查命令（不设）与 `prTrigger`（不设）中**严禁出现** `https://github.com/<owner>/<repo>/pull/<号>` 形式的 PR 链接（改用指令 ID `order <ID>` 指代，触发后从指令文件读取 PR 与载荷），防止被 GitHub 插件的本机定时任务核对误判为多条跟进任务；闹钟须用 `intervalMs` 按秒设定，并在触发处理完后由伙伴立即调用 `schedule_delete` 删除，不留 `expired` 残留。
+   - **伙伴辅助闹钟规则**：伙伴自己创建的到点复核等一次性辅助闹钟（`recurring: false`，绑定伙伴会话），其名称、提示词、前置检查命令（不设）与 `prTrigger`（不设）中**严禁出现** `https://github.com/<owner>/<repo>/pull/<号>` 形式的 PR 链接（改用指令 ID `order <ID>` 指代，触发后从指令文件读取 PR 与载荷），防止被 GitHub 插件的本机定时任务核对误判为多条跟进任务；闹钟须用 `intervalMs` 按秒设定并将 `cronExpr` 对齐 `ceil(takeover_due_at)` 分钟作安全兜底（回读 `nextFireAt` 异常时立即修正），触发处理已到点指令后由伙伴立即调用 `schedule_delete` 删除旧闹钟，若同批仍有未到点指令则同轮为剩余 `order` 续建下一条按秒闹钟，不留 `expired` 残留。
    - **在线后离线发现（≤ 10 分钟）**：配置 `{ host, cindy }` 时在线期间零唤醒，进程或主机掉线后在下一轮巡检（≤ 5.0 分钟）内发 `check_follower`；探测与机器列表短暂不一致时，在 `check_follower` 回执 `online` 后按 `onlineRecheckMinutes`（默认 5 分钟）限频。仅配置单字符串探测或未配置时，每 5 分钟最多唤醒伙伴一次（最坏发现延迟 `5.0 + 5.0 = 10.0` 分钟）。`nudge`、`forward_blocker` 遇到离线可直接回 `offline` 立即转入接管计时。
    - **恢复后暂停原跟进（≤ 10 分钟）**：整机离线或确认 Cindy 未跑时零唤醒；主机可达而 Cindy 尚未上线时按 `pauseRetryMinutes`（默认 2 分钟，受巡检周期约束约每 4 分钟一次）重试，直到 `delivered`。从 Cindy 在机器列表上线起，最坏耗时为重试等待 2 分钟 + 巡检周期 4.5–5.0 分钟 + 伙伴执行 ≤ 2 分钟 ≤ 8.5–9.0 分钟 < 10 分钟。已接管开放 PR 在非「要修」状态或单轮发现局部出错缺席时仍会触发暂停检查。
 

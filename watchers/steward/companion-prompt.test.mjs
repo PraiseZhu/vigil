@@ -88,7 +88,8 @@ test('525 SC1: auxiliary alarms forbid PR URLs, delete after handling, and examp
   assert.ok(alarmSection, 'missing section: 辅助闹钟');
   assert.match(alarmSection, /严禁出现[\s\S]*https:\/\/github\.com\/<owner>\/<repo>\/pull\/<号>[\s\S]*order <ID>/);
   assert.match(alarmSection, /schedule_delete[\s\S]*删除[\s\S]*expired/);
-  assert.match(alarmSection, /精确到秒，不按分钟取整[\s\S]*intervalMs/);
+  assert.match(alarmSection, /精确到秒，不按分钟取整[\s\S]*intervalMs[\s\S]*ceil\(takeover_due_at\)[\s\S]*nextFireAt[\s\S]*schedule_update/);
+  assert.match(alarmSection, /now < takeover_due_at[\s\S]*续建下一条按秒一次性辅助闹钟/);
 
   const match = alarmSection.match(/```json\n([\s\S]*?)\n```/);
   assert.ok(match, 'auxiliary alarm JSON example must exist');
@@ -99,6 +100,8 @@ test('525 SC1: auxiliary alarms forbid PR URLs, delete after handling, and examp
   assert.equal(example.bindToCurrentSession, true);
   assert.equal(typeof example.intervalMs, 'number');
   assert.ok(example.intervalMs > 0);
+  assert.notEqual(example.cronExpr, '0 0 1 1 *');
+  assert.match(example.cronExpr, /^\d{1,2} \d{1,2} \d{1,2} \d{1,2} \*$/);
   assert.equal(example.prTrigger, undefined);
   assert.equal(example.preRunHook, undefined);
   for (const key of ['modelAgentKind', 'model', 'providerId', 'effort', 'modelAgentDeviceId']) {
@@ -106,21 +109,22 @@ test('525 SC1: auxiliary alarms forbid PR URLs, delete after handling, and examp
   }
   assert.match(example.prompt, /order <ID/);
   assert.match(example.prompt, /schedule_delete/);
+  assert.match(example.prompt, /续建下一条按秒辅助闹钟/);
 });
 
 test('525 SC2/SC3/SC4: companion creates bound follow schedule directly, uses second-level alarm, and handles parallel takeovers without 1m polling', () => {
   const startup = sections.get('先了解再动手');
-  assert.match(startup, /不要全盘或在家目录搜索脚本文件[\s\S]*不要另建第二条跟进定时任务/);
-  assert.match(startup, /pr_card[\s\S]*claim_follow: true[\s\S]*following: true[\s\S]*follow_state: "active"/);
+  assert.match(startup, /不要全盘或在家目录搜索脚本文件[\s\S]*严禁自己新建第二条跟进定时任务[\s\S]*prNextFollowMissing/);
+  assert.match(startup, /不要提前调用 `pr_card\(\.\.\., following: true\)`[\s\S]*就绪通知[\s\S]*claim_follow: true[\s\S]*following: true/);
 
   const dedicated = sections.get('新建专属会话');
   assert.doesNotMatch(dedicated, /每隔 1 分钟复查一次/);
   assert.match(dedicated, /不安排每分钟轮询闹钟/);
   assert.match(dedicated, /ghost-install-state\/agent-skills\/skills\/\*cindy-github--pr[\s\S]*绝不执行全盘或家目录 `find`/);
   assert.match(dedicated, /schedule_create[\s\S]*targetSessionId[\s\S]*prTrigger[\s\S]*change: "any"[\s\S]*pr-node\.cjs[\s\S]*pr-heartbeat-gate\.mjs/);
-  assert.match(dedicated, /schedule_get[\s\S]*active[\s\S]*created[\s\S]*--schedule/);
+  assert.match(dedicated, /schedule_get[\s\S]*active[\s\S]*created[\s\S]*--schedule[\s\S]*send_to_session[\s\S]*就绪通知/);
 
   const takeover = sections.get('takeover');
-  assert.match(takeover, /精确到秒（`intervalMs`）[\s\S]*不含任何 PR 链接/);
-  assert.match(takeover, /多 PR 并行接管[\s\S]*并行调用 `send_to_session`[\s\S]*并行调用 `schedule_create`[\s\S]*schedule_delete/);
+  assert.match(takeover, /精确到秒（`intervalMs`）[\s\S]*ceil\(takeover_due_at\)[\s\S]*不含任何 PR 链接/);
+  assert.match(takeover, /多 PR 并行接管[\s\S]*并行调用 `send_to_session`[\s\S]*并行调用 `schedule_create`[\s\S]*schedule_delete[\s\S]*now < takeover_due_at[\s\S]*续建/);
 });
