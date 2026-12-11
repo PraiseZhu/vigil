@@ -40,11 +40,29 @@ function receiptFollower(order, flags, at) {
     });
   }
   if (order.type === 'check_follower' && ['online', 'offline'].includes(flags.result) && previous) {
+    if (flags.result === 'online') {
+      const { online_rechecked_at: _staleRecheck, probe_rechecked_at: _staleProbe, ...rest } = previous;
+      if (previous.status === 'online') {
+        return writeFollower(order.stateDir, order.pr, {
+          ...rest, status: 'online', offline_at: null, online_rechecked_at: at, probe_rechecked_at: at,
+          online_at: previous.online_at ?? at, last_activity_at: previous.last_activity_at ?? at,
+        });
+      }
+      return writeFollower(order.stateDir, order.pr, {
+        ...rest, status: 'online', online_at: at, offline_at: null, last_activity_at: at,
+      });
+    }
     return writeFollower(order.stateDir, order.pr, {
-      ...previous, status: flags.result, online_at: flags.result === 'online' ? at : previous.online_at,
-      offline_at: flags.result === 'offline' ? previous.offline_at ?? at : null,
-      last_activity_at: flags.result === 'online' ? at : previous.last_activity_at,
+      ...previous, status: 'offline', offline_at: previous.offline_at ?? at,
     });
+  }
+  if (['nudge', 'forward_blocker'].includes(order.type) && flags.result === 'offline' && previous) {
+    return writeFollower(order.stateDir, order.pr, {
+      ...previous, status: 'offline', offline_at: previous.offline_at ?? at,
+    });
+  }
+  if (['nudge', 'forward_blocker'].includes(order.type) && flags.result === 'delivered' && previous?.status === 'online') {
+    return writeFollower(order.stateDir, order.pr, { ...previous, online_rechecked_at: at });
   }
   if (flags.result === 'gone') {
     const current = readPr(order.stateDir, order.pr);
@@ -58,8 +76,14 @@ function receiptFollower(order, flags, at) {
   }
   if (order.type === 'takeover' && flags.result === 'created') {
     const original = previous?.original ?? previous;
+    const {
+      online_rechecked_at: _staleRecheck,
+      probe_rechecked_at: _staleProbe,
+      original_pause_checked_at: _stalePauseCheck,
+      ...rest
+    } = previous ?? {};
     return writeFollower(order.stateDir, order.pr, {
-      ...(previous ?? {}), device: flags.device, session: flags.session, kind: 'dedicated', takeover: true,
+      ...rest, device: flags.device, session: flags.session, kind: 'dedicated', takeover: true,
       status: 'following', offline_at: null, takeover_at: at, original: original ? {
         device: original.device ?? null, session: original.session ?? null,
       } : null,
@@ -67,10 +91,14 @@ function receiptFollower(order, flags, at) {
     });
   }
   if (order.type === 'takeover' && flags.result === 'online' && previous) {
-    return writeFollower(order.stateDir, order.pr, { ...previous, status: 'online', online_at: at, offline_at: null });
+    const { online_rechecked_at: _staleRecheck, probe_rechecked_at: _staleProbe, ...rest } = previous;
+    return writeFollower(order.stateDir, order.pr, { ...rest, status: 'online', online_at: at, offline_at: null });
   }
   if (order.type === 'pause_original' && flags.result === 'delivered' && previous) {
     return writeFollower(order.stateDir, order.pr, { ...previous, original_paused_at: at });
+  }
+  if (order.type === 'pause_original' && ['offline', 'failed'].includes(flags.result) && previous) {
+    return writeFollower(order.stateDir, order.pr, { ...previous, original_pause_checked_at: at });
   }
   return previous;
 }

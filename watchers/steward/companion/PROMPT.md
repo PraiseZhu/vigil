@@ -27,7 +27,7 @@
 
 把以下五条原样附在每个新建专属会话的启动消息里：
 
-1. 先加载 GitHub 插件的 `pr` 技能，走「接手已有 PR」入口。读全 PR 正文、关联任务 issue 的验收标准、未解决的讨论、失败检查的日志和相对基础分支的改动；有已核实的原会话记录时，用 `get_chat_history` 少量读原会话最近的结论和已定决策。
+1. 先加载 GitHub 插件的 `pr` 技能，走「接手已有 PR」入口，第一步立即调用 `pr_card` 开启本 PR 的后台跟进定时任务并确认激活，再读全 PR 正文、关联任务 issue 的验收标准、未解决的讨论、失败检查的日志和相对基础分支的改动；有已核实的原会话记录时，用 `get_chat_history` 少量读原会话最近的结论和已定决策。
 2. 动手前在会话里写下：PR 要达成什么、现在挡住合并的每一项是什么、每一项打算怎么验证。
 3. 依赖升级类只做让检查通过的最小适配，不顺手升级别的依赖；需要改变业务行为就停手。自动生成内容类只修生成结果或生成流程里导致检查失败的那一处。其余按任务 issue，无任务 issue 时按 PR 正文写明的目的，不扩大范围。
 4. 只修 CI 失败和确认成立的 P0–P2；每条修复都要有证据。修 bug 带撤掉修复就失败的测试；基础分支同样失败的问题不混进来；一轮只推一次，不合并。
@@ -41,7 +41,7 @@
 
 首条消息用「启动消息」与「先了解再动手」，再列 PR 链接、PR 正文关联的任务 issue、当前要修的问题清单以及仓库里的作者交接文档路径（确认有才带）。接管时附已核实的原会话设备和会话 ID，供读取上下文。问题清单只列核实事实，不附修法。如果没有任务 issue，明确写「无已核实的任务 issue」。
 
-建好后用 `get_session_runtime` 按新会话 ID 读回实际运行设置；模型和推理强度必须一致，且跟进定时任务是活动的才回 `created`。未确认先继续查询，不另建会话；明确不一致回 `failed`，注明实际设置和已创建的会话，避免后续重投另建。
+建好后立即用 `get_session_runtime` 按新会话 ID 读回实际运行设置，并用 `schedule_list` 查本 PR 的跟进定时任务；模型和推理强度必须一致，且跟进定时任务是活动的才回 `created`。若定时任务尚未建出，每隔 1 分钟复查一次（不要等 2 分钟以上），未确认前不另建会话；明确不一致回 `failed`，注明实际设置和已创建的会话，避免后续重投另建。
 
 ## ensure_follower
 
@@ -57,25 +57,32 @@
 
 ## takeover
 
-用 `list_machines` 在执行前再次确认载荷对应的原电脑仍离线。载荷没有确切设备时，先按「找原会话」补证；仍无法确认就不接管。原电脑已上线回 `online`；确认仍离线才走专属新建流程并在定时任务激活后回 `created`；失败回 `failed`。
+先用 `list_machines` 核实载荷对应的原电脑是否仍离线。载荷没有确切设备时，先按「找原会话」补证；仍无法确认就不接管。原电脑已上线立即回 `online`，不建会话。
+
+核对载荷里的 `takeover_due_at`（确认离线满 15 分钟时刻）：
+
+- **当前早于 `takeover_due_at`**：**不得提前建专属会话**。趁等待窗口提前完成准备（核对 PR 仍开放非草稿与 head、`list_projects` 找常驻机目标项目、读 `pr_follow_settings` 确认 `follow_model`、整理关联任务 issue 和要修问题清单），再安排一条不早于 `takeover_due_at` 的一次性定时复查；到点后立刻再用 `list_machines` 复核原电脑——已上线回 `online`，仍离线才立即按已核实参数调用 `send_to_session` 新建专属会话。
+- **当前已到或晚于 `takeover_due_at`**：确认仍离线后立即走专属新建流程。
+
+新建后按「新建专属会话」核实模型、推理强度和活动跟进定时任务，全部确认后回 `created`；失败回 `failed`。
 
 `node watchers/steward/bin/steward-ack.mjs --order <ID> --result created --device <设备ID> --session <会话ID> --schedule <定时任务ID>`
 
 ## pause_original
 
-用 `list_machines` 确认载荷指定的原电脑可达。用 `schedule_list` / `schedule_get` 同时核对原会话绑定、本 PR 和定时任务 ID，只在原电脑用 `schedule_pause` 暂停这一条，不删除；回读确认后，用 `send_to_session` 告知原会话已经接管、不要再跟进。两步都确认才回 `delivered`；明确原电脑离线回 `offline`；其他失败回 `failed`。
+以 `list_machines` 的 Cindy 在线状态为准（不以 SSH 可达代替 Cindy 在线），确认载荷指定的原电脑在线。原电脑在机器列表明确离线时直接回 `offline`（原电脑恢复后总管会自动再派）。确认在线后，用 `schedule_list` / `schedule_get` 同时核对原会话绑定、本 PR 和定时任务 ID，只在原电脑用 `schedule_pause` 暂停这一条，不删除；回读确认后，用 `send_to_session` 告知原会话已经接管、不要再跟进。两步都确认才回 `delivered`；其他失败回 `failed`。
 
 `node watchers/steward/bin/steward-ack.mjs --order <ID> --result delivered`
 
 ## nudge
 
-用 `send_to_session` 给已登记且在线的跟进方发消息，请它用 `/pr` 对该 PR 跑一轮。宿主确认送达或排队回 `delivered`；核实会话不存在回 `gone`；否则回 `failed`。
+用 `send_to_session` 给已登记且在线的跟进方发消息，请它用 `/pr` 对该 PR 跑一轮。宿主确认送达或排队回 `delivered`；用 `list_machines` 核实跟进方设备明确离线回 `offline`；核实会话不存在回 `gone`；否则回 `failed`。
 
 `node watchers/steward/bin/steward-ack.mjs --order <ID> --result delivered`
 
 ## forward_blocker
 
-用 `send_to_session` 把该 PR 的已核实阻塞事实原样转给已登记跟进方，包括相关检查或告警链接与 head，不建议修法。确认送达或排队回 `delivered`；核实会话不存在回 `gone`；否则回 `failed`。
+用 `send_to_session` 把该 PR 的已核实阻塞事实原样转给已登记跟进方，包括相关检查或告警链接与 head，不建议修法。确认送达或排队回 `delivered`；用 `list_machines` 核实跟进方设备明确离线回 `offline`；核实会话不存在回 `gone`；否则回 `failed`。
 
 `node watchers/steward/bin/steward-ack.mjs --order <ID> --result delivered`
 

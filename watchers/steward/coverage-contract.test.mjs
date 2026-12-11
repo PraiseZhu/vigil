@@ -48,7 +48,7 @@ function setup(t) {
   fs.writeFileSync(file, JSON.stringify({
     authors: ['ExampleUser'], repos: [REPO], stateDir: 'state',
     policies: { [REPO]: { chores: { followerLogin: 'ExampleUser' } } },
-    presence: { commands: { ExampleDevice: 'exit 0' } },
+    presence: { commands: { ExampleDevice: { host: 'exit 0', cindy: 'exit 0' } } },
   }));
   const profile = loadProfile({ file });
   const stateDir = profile.stateDir;
@@ -158,10 +158,11 @@ test('503 SC8/SC10: failed wait reads log once per scan tick and do not mask tru
   assert.equal(orders('notify_human').length, 1);
   assert.equal(log.filter((line) => line.includes('等待事实读取失败') && line.includes('base checks unavailable')).length, 2);
   writeFollower(stateDir, PR, { ...original, status: 'offline', offline_at: at(60).toISOString() });
-  await tick(74);
+  await tick(69);
   assert.equal(orders('takeover').length, 0);
-  await tick(75);
+  await tick(70);
   assert.equal(orders('takeover').length, 1);
+  assert.equal(orders('takeover')[0].payload.takeover_due_at, at(75).toISOString());
 });
 
 for (const classification of ['要修', '等待中']) {
@@ -177,11 +178,12 @@ for (const classification of ['要修', '等待中']) {
     await tick(6, waiting);
     assert.equal(orders('check_follower').length, 1);
     await ack(orders('check_follower')[0], 'offline', 6);
-    await tick(20, waiting);
+    await tick(15, waiting);
     assert.equal(orders('takeover').length, 0);
-    await tick(21, waiting);
+    await tick(16, waiting);
     await tick(22, waiting);
     assert.equal(orders('takeover').length, 1);
+    assert.equal(orders('takeover')[0].payload.takeover_due_at, at(21).toISOString());
     assert.equal(orders('notify_human').length, 0);
   });
 }
@@ -873,10 +875,12 @@ test('takeover created starts a fresh 15-minute clock for the next offline episo
   await tick(20, fact());
   await ack(orders('check_follower')[0], 'offline', 20);
   assert.equal(readFollower(stateDir, PR).offline_at, at(20).toISOString());
-  await tick(34, fact());
+  await tick(29, fact());
   assert.equal(orders('takeover').length, 1);
-  await tick(35, fact());
+  await tick(30, fact());
   assert.equal(orders('takeover').length, 2);
+  assert.deepEqual(orders('takeover').map((item) => item.payload.takeover_due_at).sort(),
+    [at(15).toISOString(), at(35).toISOString()]);
 });
 
 test('SC10: ack CLI rejects unknown, incomplete, and incompatible results without mutating state', async (t) => {
