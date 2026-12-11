@@ -234,8 +234,9 @@ async function handleFact({ profile, fact, dryRun, now, probeDevice }) {
   const originalPresence = !dryRun && !state.halted && follower?.takeover === true
     && !follower.original_paused_at && Boolean(originalDevice)
     ? probeDevice(originalDevice).state : 'offline';
-  const followerPresence = !dryRun && !state.halted && follower?.status === 'online' && Boolean(follower.device)
-    ? probeDevice(follower.device).state : 'online';
+  const followerPresence = !dryRun && !state.halted && follower?.status === 'online'
+    ? (follower.device ? probeDevice(follower.device).state : 'unconfigured')
+    : 'online';
   const actions = decideCoverage({
     fact, state: nextState, follower, orders, receipts, now,
     originalPresence, followerPresence,

@@ -713,3 +713,43 @@ test('523 P2-1/P2-3: pause_original timeout notify survives non-repair ticks and
   assert.equal(afterWait.length, 1);
   assert.equal(afterWait[0].delivered, true);
 });
+
+test('523 SC1: online follower with null device is treated as unconfigured and rechecks at onlineRecheckMinutes', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'steward-523-devnull-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const at = (minute) => new Date(BASE.getTime() + minute * 60_000);
+  const profile = { stateDir: dir, presence: { commands: {} } };
+  writePr(dir, PR, { ...state(at(0).toISOString()), classification: '要修' });
+
+  // Reachable path: ensure_follower -> offline (device: null) -> takeover -> online (device still null)
+  await coverage({ profile, facts: [fact()], now: () => at(0), log: () => {} });
+  const ensure = readOrders(dir).filter(({ type }) => type === 'ensure_follower');
+  assert.equal(ensure.length, 1);
+  await applyAck({ stateDir: dir, orderId: ensure[0].id, result: 'offline', now: at(1) });
+  assert.equal(readFollower(dir, PR).device, null);
+
+  await coverage({ profile, facts: [fact()], now: () => at(11), log: () => {} });
+  const takeovers = readOrders(dir).filter(({ type }) => type === 'takeover');
+  assert.equal(takeovers.length, 1);
+  await applyAck({ stateDir: dir, orderId: takeovers[0].id, result: 'online', now: at(15) });
+  const onlineNoDevice = readFollower(dir, PR);
+  assert.equal(onlineNoDevice.status, 'online');
+  assert.equal(onlineNoDevice.device, null);
+
+  // Before onlineRecheckMinutes (19m = 15 + 4) -> no check_follower
+  await coverage({ profile, facts: [fact()], now: () => at(19), log: () => {} });
+  assert.equal(readOrders(dir).filter(({ type }) => type === 'check_follower').length, 0);
+
+  // At onlineRecheckMinutes (20m = 15 + 5) -> emits check_follower instead of assuming online
+  await coverage({ profile, facts: [fact()], now: () => at(20), log: () => {} });
+  const checks = readOrders(dir).filter(({ type }) => type === 'check_follower');
+  assert.equal(checks.length, 1);
+
+  // Direct decideCoverage defense-in-depth: null device with default followerPresence still rechecks at 5m
+  const direct = decideCoverage({
+    fact: fact(), state: state(at(0).toISOString()),
+    follower: follower({ device: null, session: null, status: 'online', online_at: at(15).toISOString(), last_activity_at: at(15).toISOString() }),
+    now: at(20),
+  });
+  assert.deepEqual(direct.map(({ type }) => type), ['check_follower']);
+});

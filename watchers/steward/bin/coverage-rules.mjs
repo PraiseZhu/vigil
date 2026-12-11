@@ -280,7 +280,9 @@ export function decideCoverage({
   const status = follower.status ?? 'following';
   const followCycle = Math.max(enteredAt ?? 0, timestamp(follower.takeover_at ?? follower.followed_at) ?? 0);
   const lastMovement = Math.max(followCycle, activityAt ?? 0);
-  const normalizedFollowerPresence = normalizePresence(followerPresence, true);
+  const normalizedFollowerPresence = !follower.device
+    ? 'unconfigured'
+    : normalizePresence(followerPresence, true);
 
   if (status === 'offline') {
     const offlineAt = timestamp(follower.offline_at ?? now);
