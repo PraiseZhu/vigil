@@ -233,6 +233,17 @@ class StewardScriptTest(unittest.TestCase):
         self.assert_delivery(ids, False)
         self.assertFalse((self.state / "last-scan.json").exists())
 
+    def test_525_takeover_action_forbids_pr_url_in_alarm_and_binds_schedule_directly(self):
+        order_id, = self.seed(count=1, types=["takeover"])
+        result, frames = self.run_host()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([item["type"] for item in frames], ["call", "complete"])
+        message = frames[0]["params"]["message"]
+        self.assertIn(f"指令 {order_id} / takeover", message)
+        self.assertIn("不含 PR 链接的按秒辅助闹钟", message)
+        self.assertIn("直接绑定跟进定时任务", message)
+        self.assertIn("删除该辅助闹钟", message)
+
 
 if __name__ == "__main__":
     unittest.main()

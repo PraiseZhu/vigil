@@ -259,12 +259,19 @@ git -C <配置插件仓> show <backupRef>:<file>
 - 主机探测失败直接判 `offline`（不执行 `cindy` 命令、不唤醒伙伴发 `pause_original`）；主机通而 `cindy` 失败判 `cindy_offline`（在线跟进方立即触发 `check_follower`，恢复暂停保持静默不唤醒伙伴）；两项均退出 0 判 `online`。
 - 仅写旧式单字符串或省略 `cindy` 时，成功判 `host_only`：在线跟进方在要修且非等待期间每 `onlineRecheckMinutes`（默认 5 分钟）复核一次；恢复暂停发出后若伙伴查机器列表仍离线并回 `offline`，总管在 `pauseRetryMinutes`（默认 2 分钟）后重试，直到伙伴确认暂停（回执 `delivered`）。
 
-3. **时间预算与唤醒频率上限**：
-   - **离线接管（第 15–20 分钟）**：默认 `takeoverLeadMinutes = 5`，在 `offline_at + 10 分钟` 发出 `takeover` 并携带 `takeover_due_at = offline_at + 15 分钟`。最坏三段耗时为巡检间隔 3 分钟 + 单轮巡检 ≤ 2 分钟 + 到点后伙伴复核并建会话激活跟进定时任务 ≤ 4 分钟（通过提前预查项目/模型/PR 事实、要求新会话第一步先激活跟进定时任务以及每 1 分钟复核一次状态实现），全程在第 20 分钟前完成接管；15 分钟内恢复在线则取消接管，绝不提前建会话。
+3. **时间预算、伙伴辅助闹钟规则与唤醒频率上限**：
+   - **离线接管（第 15–20 分钟）**：默认 `takeoverLeadMinutes = 5`，在 `offline_at + 10 分钟` 发出 `takeover` 并携带 `takeover_due_at = offline_at + 15 分钟`；经巡检间隔 3.0 分钟 + 单轮巡检耗时 ≤ 2.0 分钟，最晚在确认离线后第 15.0 分钟送达伙伴。未到 `takeover_due_at` 时绝不提前建会话，先完成项目、`follow_model`、本机更新稳定技能目录 `<skill-dir>`、时区与 PR 事实预查，并按秒设定一次性到点闹钟。到点后伙伴在同一轮内并行建会话、核对运行设置、直接按 GitHub 插件认可形式绑定跟进定时任务（不靠新会话搜文件、不设每分钟轮询闹钟）、回读确认激活后回 `created` 并删除该闹钟；新会话随后在 `pr_card` 认领该任务。到点后四段最坏耗时：
+     1. **到点闹钟触发**：≤ 0.5 分钟（用 `intervalMs` 按秒对齐 `takeover_due_at + 2 秒`，不按分钟取整）；
+     2. **伙伴建会话**：≤ 1.5 分钟（同轮复核机器列表、并行 `send_to_session` 建专属会话并 `get_session_runtime` 核对运行设置）；
+     3. **跟进激活**：≤ 0.5 分钟（伙伴同轮 `schedule_list` 去重后直接 `schedule_create` 绑定新会话）；
+     4. **伙伴核实回 `created`**：≤ 0.5 分钟（伙伴同轮 `schedule_get` 回读确认 `active`、写 `steward-ack.mjs --result created` 并删除辅助闹钟）。
+     到点后合计 ≤ 3.0 分钟，确认离线后最坏在第 **18.0 分钟**（≤ 第 19.0 分钟，留至少 1 分钟余量）完成接管；同电脑多个 PR 同时接管时同轮并行处理，互不拖慢；15 分钟内恢复在线则取消接管。
+   - **伙伴辅助闹钟规则**：伙伴自己创建的到点复核等一次性辅助闹钟（`recurring: false`，绑定伙伴会话），其名称、提示词、前置检查命令（不设）与 `prTrigger`（不设）中**严禁出现** `https://github.com/<owner>/<repo>/pull/<号>` 形式的 PR 链接（改用指令 ID `order <ID>` 指代，触发后从指令文件读取 PR 与载荷），防止被 GitHub 插件的本机定时任务核对误判为多条跟进任务；闹钟须用 `intervalMs` 按秒设定，并在触发处理完后由伙伴立即调用 `schedule_delete` 删除，不留 `expired` 残留。
    - **在线后离线发现（≤ 10 分钟）**：配置 `{ host, cindy }` 时在线期间零唤醒，进程或主机掉线后在下一轮巡检（≤ 5.0 分钟）内发 `check_follower`；探测与机器列表短暂不一致时，在 `check_follower` 回执 `online` 后按 `onlineRecheckMinutes`（默认 5 分钟）限频。仅配置单字符串探测或未配置时，每 5 分钟最多唤醒伙伴一次（最坏发现延迟 `5.0 + 5.0 = 10.0` 分钟）。`nudge`、`forward_blocker` 遇到离线可直接回 `offline` 立即转入接管计时。
    - **恢复后暂停原跟进（≤ 10 分钟）**：整机离线或确认 Cindy 未跑时零唤醒；主机可达而 Cindy 尚未上线时按 `pauseRetryMinutes`（默认 2 分钟，受巡检周期约束约每 4 分钟一次）重试，直到 `delivered`。从 Cindy 在机器列表上线起，最坏耗时为重试等待 2 分钟 + 巡检周期 4.5–5.0 分钟 + 伙伴执行 ≤ 2 分钟 ≤ 8.5–9.0 分钟 < 10 分钟。已接管开放 PR 在非「要修」状态或单轮发现局部出错缺席时仍会触发暂停检查。
 
 4. **常驻机上线变更清单**：
    - 更新常驻机仓外 `profile.json`：将 `presence.commands` 中各受监控设备从单条 SSH 命令升级为 `{"host": ..., "cindy": ...}`；`coverage` 可保持默认值（`onlineRecheckMinutes: 5`、`takeoverLeadMinutes: 5`、`pauseRetryMinutes: 2`），或按需显式写入顶层 `coverage`（仓级 `policies.<repo>.coverage` 可覆写）。
    - 同步更新常驻机上的总管源码、巡检脚本（`watchers/steward/bin/steward-script.py`）和伙伴说明（`watchers/steward/companion/PROMPT.md`）。
+   - 清理常驻机上历史遗留的旧版伙伴一次性辅助闹钟：先用 `schedule_list`（`device: "local"`）筛选绑定 PR 总管伙伴会话且 `recurring: false` 的条目，核对形态为名称形如「到点复核 PR #<号> ...」或「1分钟复查 PR #<号> ...」、提示词含 `https://github.com/<owner>/<repo>/pull/<号>` 链接、状态多为 `expired`（或旧版待触发 `active`）的残留闹钟；逐条确认不是任何 PR 的循环跟进定时任务后，用 `schedule_delete` 删除，避免干扰 GitHub 插件归属核对。
    - 先跑 `STEWARD_PROFILE=<仓外配置> node watchers/steward/bin/steward.mjs tick --dry-run` 核对配置解析和探测结果无误，再恢复巡检并做离线演练验收。

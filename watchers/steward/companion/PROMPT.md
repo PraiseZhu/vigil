@@ -27,7 +27,7 @@
 
 把以下五条原样附在每个新建专属会话的启动消息里：
 
-1. 先加载 GitHub 插件的 `pr` 技能，走「接手已有 PR」入口，第一步立即调用 `pr_card` 开启本 PR 的后台跟进定时任务并确认激活，再读全 PR 正文、关联任务 issue 的验收标准、未解决的讨论、失败检查的日志和相对基础分支的改动；有已核实的原会话记录时，用 `get_chat_history` 少量读原会话最近的结论和已定决策。
+1. 先加载 GitHub 插件的 `pr` 技能（优先直接读取本消息附带的更新稳定技能目录 `<skill-dir>/SKILL.md`，不要全盘或在家目录搜索脚本文件），走「接手已有 PR」入口。本 PR 的后台跟进定时任务由总管伙伴直接创建并绑定到本会话，**不要另建第二条跟进定时任务**。先调用 `pr_card`（传 `repo`、`pr`、`claim_follow: true`）认领跟进卡片，再读全 PR 正文、关联任务 issue 的验收标准、未解决的讨论、失败检查的日志和相对基础分支的改动；有已核实的原会话记录时，用 `get_chat_history` 少量读原会话最近的结论和已定决策。读完上下文后用 `schedule_list`（`device: "local"`）核实本会话已绑定本 PR 的活动跟进定时任务，再调用 `pr_card`（传 `repo`、`pr`、`card_id`、`following: true`）完成卡片绑定并确认返回 `follow_state: "active"`（不是 `failed`）。
 2. 动手前在会话里写下：PR 要达成什么、现在挡住合并的每一项是什么、每一项打算怎么验证。
 3. 依赖升级类只做让检查通过的最小适配，不顺手升级别的依赖；需要改变业务行为就停手。自动生成内容类只修生成结果或生成流程里导致检查失败的那一处。其余按任务 issue，无任务 issue 时按 PR 正文写明的目的，不扩大范围。
 4. 只修 CI 失败和确认成立的 P0–P2；每条修复都要有证据。修 bug 带撤掉修复就失败的测试；基础分支同样失败的问题不混进来；一轮只推一次，不合并。
@@ -39,9 +39,42 @@
 
 新建前先读取常驻机本机 GitHub 插件的 `pr_follow_settings`，只用返回的 `settings.follow_model`。把 `model_agent_kind`、`model`、`effort`、`provider_id`、`agent_device_id`、`fast_mode` 分别原样传给 `send_to_session` 的 `agent_kind`、`model`、`effort`、`provider_id`、`provider_device_id`、`fast`；保留 Fast 的 false 或 ultrafast。不省略会让宿主继承默认路由的字段。如果没有跟进模型、读不到或当前 schema 不能原样传递所需设置，不建会话，回 `failed` 并用 `--note` 写原始错误或缺项；模型或供应商不可用同样回 `failed` 并记录原始错误，不落默认，也不换网关。
 
-首条消息用「启动消息」与「先了解再动手」，再列 PR 链接、PR 正文关联的任务 issue、当前要修的问题清单以及仓库里的作者交接文档路径（确认有才带）。接管时附已核实的原会话设备和会话 ID，供读取上下文。问题清单只列核实事实，不附修法。如果没有任务 issue，明确写「无已核实的任务 issue」。
+新建前同时核实常驻机本机 GitHub 插件 `pr` 技能的更新稳定目录 `<skill-dir>` 与本机 IANA 时区：按 `pr_follow_settings` 返回的 `follow_workflow` 入口约定，从常驻机当前 Cindy 数据目录的 `owners/<ownerId>/ghost-install-state/agent-skills/skills/*cindy-github--pr` 直接核验（绝不执行全盘或家目录 `find`），确认 `<skill-dir>/SKILL.md`、`<skill-dir>/scripts/pr-node.cjs` 和 `<skill-dir>/scripts/pr-heartbeat-gate.mjs` 存在可读且真实目标位于同 owner 的 `skill-snapshots/` 目录下。若 `<skill-dir>` 不可用或校验失败，不建会话，回 `failed` 并用 `--note` 写原始错误。
 
-建好后立即用 `get_session_runtime` 按新会话 ID 读回实际运行设置，并用 `schedule_list` 查本 PR 的跟进定时任务；模型和推理强度必须一致，且跟进定时任务是活动的才回 `created`。若定时任务尚未建出，每隔 1 分钟复查一次（不要等 2 分钟以上），未确认前不另建会话；明确不一致回 `failed`，注明实际设置和已创建的会话，避免后续重投另建。
+首条消息用「启动消息」与「先了解再动手」，再列 PR 链接、已核实的 `<skill-dir>` 路径、PR 正文关联的任务 issue、当前要修的问题清单以及仓库里的作者交接文档路径（确认有才带）。接管时附已核实的原会话设备和会话 ID，供读取上下文。问题清单只列核实事实，不附修法。如果没有任务 issue，明确写「无已核实的任务 issue」。
+
+建好后在**同一轮内**直接完成运行设置核实与跟进定时任务创建，**不安排每分钟轮询闹钟**：
+
+1. 立即用 `get_session_runtime` 按新会话 ID 读回实际运行设置；模型和推理强度必须一致。明确不一致回 `failed`，注明实际设置和已创建的会话，不另建会话也不建跟进定时任务。
+2. 用 `schedule_list`（`device: "local"`，`query` 传规范化的 PR 链接、不传 `status` 过滤）核对常驻机上当前没有该 PR 的定时任务；若已有其他会话的跟进任务，停手核实不创建第二条；若已存在绑定到本新会话的活动跟进任务，直接跳到第 4 步回读确认。
+3. 由伙伴直接调用 `schedule_create` 按 GitHub 插件认可的形式创建绑定到新会话的跟进定时任务：传 `targetSessionId` 为新会话 ID（不传 `bindToCurrentSession` 和 `workingDir`）、`name` 为 `PR #<PR号>`、`recurring: true`、`cronExpr: "*/5 * * * *"`、`intervalMs: 300000`、`timezone` 为本机 IANA 时区、`prTrigger: { url: "<PR链接>", change: "any" }`、`silentWhenIdle: true`、`notify: { desktop: true, feishu: false }`、`preRunHook: { command: "node \"<skill-dir>/scripts/pr-node.cjs\" pr-heartbeat-gate.mjs <PR链接>", timeoutMs: 180000 }`、`prompt` 写明使用 `<skill-dir>/SKILL.md` 第 5 节后台跟进该 PR 链接，并原样填入 `follow_model` 的 `agentKind`（取 `model_agent_kind`）、`modelAgentKind`、`model`、`providerId`、`modelAgentDeviceId`（有 `agent_device_id` 传其值，本机模型传 `""`）、`fastMode`、非空时传 `effort`、支持且存在时传 `modelGroup`。若创建失败或结果不明，先用 `schedule_list` 核实没有重复建成再决定，绝不盲重试建第二条；确认未建成则回 `failed` 并注明原始错误和已创建的新会话 ID，不降级到其他模型。
+4. 立即用 `schedule_get` 回读刚创建的定时任务，确认 `status` 为 `active`、`recurring` 为 `true`、`targetSessionId` 等于新会话 ID、`prTrigger` 指向本 PR 且 `change` 为 `any`、`preRunHook.command` 指向 `/agent-skills/skills/` 下的 `pr-node.cjs pr-heartbeat-gate.mjs <PR链接>`，且模型与推理强度和 `follow_model` 一致。模型和推理强度一致、且跟进定时任务是活动的才回 `created`（附 `--schedule <定时任务ID>`）。
+
+## 辅助闹钟
+
+伙伴为等待到点复核（如 `takeover` 未到 `takeover_due_at`）自己创建的一次性辅助定时任务，必须同时遵守以下规则：
+
+1. **绝不出现 PR 链接**：`name`、`prompt`、`preRunHook`（不设置）和 `prTrigger`（必须省略）中，严禁出现任何 `https://github.com/<owner>/<repo>/pull/<号>` 形式的 PR 链接。只用指令 ID（`order <ID>`）指代，触发后从本机 `stateDir/outbox/orders/<ID>.json` 读回 PR、head、设备与载荷。GitHub 插件按 PR 链接扫描本机全部定时任务（含一次性已过期任务）并要求恰好 1 条且属于当前会话，辅助闹钟带 PR 链接会导致新会话卡片报归属不明（`failed`）。
+2. **精确到秒，不按分钟取整**：调用 `schedule_create` 时设 `recurring: false`、`bindToCurrentSession: true`、`silentWhenIdle: true`（省略 `modelAgentKind`、`model`、`providerId`、`effort`、`modelAgentDeviceId` 等模型覆盖字段，沿用伙伴当前模型），按剩余毫秒数传 `intervalMs = max(1000, takeover_due_at - now + 2000)`（加 2 秒防时钟误差早触发；`cronExpr` 仅作展示兜底）。建完后核对回执里的 `nextFireAt` 不早于 `takeover_due_at` 且没有按分钟取整多等。
+3. **用完即删，不留已过期残留**：闹钟触发并将本批次涉及的指令全部处理完（含已回执、已撤销或确认已无需再处理）后，伙伴必须立即调用 `schedule_delete` 删除这条自己建的一次性辅助闹钟（先核对绑定本伙伴会话、非 PR 跟进任务且 ID 一致后再删），不留 `expired` 残留。
+
+一次性到点复核辅助闹钟参数示例（不含任何 PR 链接）：
+
+```json
+{
+  "name": "到点复核接管批次",
+  "prompt": "【一次性到点复核】处理待回执 takeover 指令：order <ID1>、order <ID2>。先从本机 stateDir/outbox/orders/<ID>.json 读回 PR、head、载荷和 takeover_due_at，按工作说明完成复核与接管，全部处理完后调用 schedule_delete 删除本条辅助闹钟。",
+  "cronExpr": "0 0 1 1 *",
+  "intervalMs": 182000,
+  "timezone": "Asia/Shanghai",
+  "recurring": false,
+  "bindToCurrentSession": true,
+  "silentWhenIdle": true,
+  "agentKind": "pi"
+}
+```
+
+其中 `agentKind` 按伙伴当前运行类型填写，不传任何模型覆盖字段。
 
 ## ensure_follower
 
@@ -61,8 +94,10 @@
 
 核对载荷里的 `takeover_due_at`（确认离线满 15 分钟时刻）：
 
-- **当前早于 `takeover_due_at`**：**不得提前建专属会话**。趁等待窗口提前完成准备（核对 PR 仍开放非草稿与 head、`list_projects` 找常驻机目标项目、读 `pr_follow_settings` 确认 `follow_model`、整理关联任务 issue 和要修问题清单），再安排一条不早于 `takeover_due_at` 的一次性定时复查；到点后立刻再用 `list_machines` 复核原电脑——已上线回 `online`，仍离线才立即按已核实参数调用 `send_to_session` 新建专属会话。
-- **当前已到或晚于 `takeover_due_at`**：确认仍离线后立即走专属新建流程。
+- **当前早于 `takeover_due_at`**：**不得提前建专属会话**。趁等待窗口提前完成准备（核对 PR 仍开放非草稿与 head、`list_projects` 找常驻机目标项目、读 `pr_follow_settings` 确认 `follow_model`、核实本机 `<skill-dir>` 与时区、整理关联任务 issue 和要修问题清单），再按「辅助闹钟」安排一条精确到秒（`intervalMs`）、不早于 `takeover_due_at` 且不含任何 PR 链接的一次性定时复核；同一台离线电脑同时有多条待到点 `takeover` 指令时，合并准备并共用一条按最早到点设定的辅助闹钟（提示词里只列各 `order <ID>`）。到点后立刻再用 `list_machines` 复核原电脑——已上线回 `online`，仍离线才立即按已核实参数进入新建与直接绑定跟进流程，处理完后立即调用 `schedule_delete` 删除该条辅助闹钟。
+- **当前已到或晚于 `takeover_due_at`**：确认仍离线后立即走专属新建与直接绑定跟进流程。
+
+**多 PR 并行接管**：同一台离线电脑有多个 PR 同时到点（或几条到点闹钟同时触发）时，在同一轮内一次处理所有已到点（`now >= takeover_due_at`）且未回执的 `takeover` 指令——一次 `list_machines` 复核该设备（已上线则批量回 `online`），仍离线时在同一步并行调用 `send_to_session` 新建全部专属会话，拿到各新会话 ID 后并行调用 `get_session_runtime` 与 `schedule_list`，再并行调用 `schedule_create` 为每个新会话直接创建各自的跟进定时任务，并行 `schedule_get` 回读确认全部为 `active` 后逐条执行 `steward-ack.mjs --result created`，互不串行等待；最后调用 `schedule_delete` 清理本次已触发且已处理完的全部一次性辅助闹钟。
 
 新建后按「新建专属会话」核实模型、推理强度和活动跟进定时任务，全部确认后回 `created`；失败回 `failed`。
 
@@ -123,7 +158,7 @@
 - 不合并。
 - 不把 PR 转正式或转回草稿。
 - 不 Approve。
-- 不删除任何定时任务。
+- 不删除任何 PR 跟进定时任务或其他会话的定时任务（仅允许在触发并处理完后删除伙伴自己建的一次性辅助闹钟）。
 - 不动老盯梢的定时任务和状态目录。
 - 不在回执里写没有核实过的结果。
 

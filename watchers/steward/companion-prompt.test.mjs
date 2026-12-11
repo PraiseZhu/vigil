@@ -8,7 +8,8 @@ const sections = new Map([...prompt.matchAll(/^## (.+)\n([\s\S]*?)(?=^## |(?![\s
   .map(([, title, body]) => [title, body]));
 const restrictions = [
   '不自己改代码', '不推送', '不合并', '不把 PR 转正式或转回草稿',
-  '不 Approve', '不删除任何定时任务', '不动老盯梢的定时任务和状态目录',
+  '不 Approve', '不删除任何 PR 跟进定时任务或其他会话的定时任务（仅允许在触发并处理完后删除伙伴自己建的一次性辅助闹钟）',
+  '不动老盯梢的定时任务和状态目录',
   '不在回执里写没有核实过的结果',
 ];
 
@@ -75,11 +76,51 @@ test('507 SC6: notices include follower evidence and archive checks all five gat
   assert.match(body, /archive_sessions.*deviceId::sessionId.*archived.*已归档或已删除.*gone.*skipped.*写原因.*失败.*failed/);
 });
 
-test('523 SC2/SC3/SC4/SC6: prompt covers early-prep takeover gate, first-step pr_card, 1m recheck, offline acks and Cindy-based pause', () => {
-  assert.match(sections.get('先了解再动手'), /第一步立即调用 `pr_card` 开启本 PR 的后台跟进定时任务并确认激活/);
-  assert.match(sections.get('新建专属会话'), /每隔 1 分钟复查一次/);
+test('523 SC2/SC3/SC4/SC6: prompt covers early-prep takeover gate, offline acks and Cindy-based pause', () => {
   assert.match(sections.get('takeover'), /takeover_due_at[\s\S]*不得提前建专属会话[\s\S]*到点后立刻再用 `list_machines` 复核/);
   assert.match(sections.get('pause_original'), /以 `list_machines` 的 Cindy 在线状态为准[\s\S]*明确离线时直接回 `offline`/);
   assert.match(sections.get('nudge'), /list_machines.*明确离线回 `offline`/);
   assert.match(sections.get('forward_blocker'), /list_machines.*明确离线回 `offline`/);
+});
+
+test('525 SC1: auxiliary alarms forbid PR URLs, delete after handling, and example carries no PR URL', () => {
+  const alarmSection = sections.get('辅助闹钟');
+  assert.ok(alarmSection, 'missing section: 辅助闹钟');
+  assert.match(alarmSection, /严禁出现[\s\S]*https:\/\/github\.com\/<owner>\/<repo>\/pull\/<号>[\s\S]*order <ID>/);
+  assert.match(alarmSection, /schedule_delete[\s\S]*删除[\s\S]*expired/);
+  assert.match(alarmSection, /精确到秒，不按分钟取整[\s\S]*intervalMs/);
+
+  const match = alarmSection.match(/```json\n([\s\S]*?)\n```/);
+  assert.ok(match, 'auxiliary alarm JSON example must exist');
+  const rawJson = match[1];
+  assert.doesNotMatch(rawJson, /https?:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+/i);
+  const example = JSON.parse(rawJson);
+  assert.equal(example.recurring, false);
+  assert.equal(example.bindToCurrentSession, true);
+  assert.equal(typeof example.intervalMs, 'number');
+  assert.ok(example.intervalMs > 0);
+  assert.equal(example.prTrigger, undefined);
+  assert.equal(example.preRunHook, undefined);
+  for (const key of ['modelAgentKind', 'model', 'providerId', 'effort', 'modelAgentDeviceId']) {
+    assert.equal(example[key], undefined, `companion alarm example must omit ${key}`);
+  }
+  assert.match(example.prompt, /order <ID/);
+  assert.match(example.prompt, /schedule_delete/);
+});
+
+test('525 SC2/SC3/SC4: companion creates bound follow schedule directly, uses second-level alarm, and handles parallel takeovers without 1m polling', () => {
+  const startup = sections.get('先了解再动手');
+  assert.match(startup, /不要全盘或在家目录搜索脚本文件[\s\S]*不要另建第二条跟进定时任务/);
+  assert.match(startup, /pr_card[\s\S]*claim_follow: true[\s\S]*following: true[\s\S]*follow_state: "active"/);
+
+  const dedicated = sections.get('新建专属会话');
+  assert.doesNotMatch(dedicated, /每隔 1 分钟复查一次/);
+  assert.match(dedicated, /不安排每分钟轮询闹钟/);
+  assert.match(dedicated, /ghost-install-state\/agent-skills\/skills\/\*cindy-github--pr[\s\S]*绝不执行全盘或家目录 `find`/);
+  assert.match(dedicated, /schedule_create[\s\S]*targetSessionId[\s\S]*prTrigger[\s\S]*change: "any"[\s\S]*pr-node\.cjs[\s\S]*pr-heartbeat-gate\.mjs/);
+  assert.match(dedicated, /schedule_get[\s\S]*active[\s\S]*created[\s\S]*--schedule/);
+
+  const takeover = sections.get('takeover');
+  assert.match(takeover, /精确到秒（`intervalMs`）[\s\S]*不含任何 PR 链接/);
+  assert.match(takeover, /多 PR 并行接管[\s\S]*并行调用 `send_to_session`[\s\S]*并行调用 `schedule_create`[\s\S]*schedule_delete/);
 });
