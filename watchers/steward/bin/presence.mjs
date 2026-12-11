@@ -46,8 +46,8 @@ export function probeDevicePresence({
   if (entry.kind === 'single') {
     const ok = runShellCommand({ command: entry.command, device, env, run, timeoutMs });
     return {
-      configured: true, state: ok ? 'online' : 'offline',
-      available: ok, hostAvailable: ok, cindyAvailable: ok,
+      configured: true, state: ok ? 'host_only' : 'offline',
+      available: ok, hostAvailable: ok, cindyAvailable: ok ? null : false,
     };
   }
   const hostOk = runShellCommand({ command: entry.host, device, env, run, timeoutMs });

@@ -15,7 +15,7 @@
     }
   },
   "coverage": {
-    "onlineRecheckMinutes": 6,
+    "onlineRecheckMinutes": 5,
     "takeoverLeadMinutes": 5,
     "pauseRetryMinutes": 2
   },

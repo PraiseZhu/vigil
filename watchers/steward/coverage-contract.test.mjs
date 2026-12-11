@@ -48,7 +48,7 @@ function setup(t) {
   fs.writeFileSync(file, JSON.stringify({
     authors: ['ExampleUser'], repos: [REPO], stateDir: 'state',
     policies: { [REPO]: { chores: { followerLogin: 'ExampleUser' } } },
-    presence: { commands: { ExampleDevice: 'exit 0' } },
+    presence: { commands: { ExampleDevice: { host: 'exit 0', cindy: 'exit 0' } } },
   }));
   const profile = loadProfile({ file });
   const stateDir = profile.stateDir;

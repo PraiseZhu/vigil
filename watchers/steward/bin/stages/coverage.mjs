@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { decideCoverage, isFollowerRecoveryOrder, latestFollowerActivity } from '../coverage-rules.mjs';
+import { decideCoverage, decidePauseOnly, isFollowerRecoveryOrder, latestFollowerActivity } from '../coverage-rules.mjs';
 import { clearFollower, clearMatchingFollower, readFollower, writeFollower } from '../followers.mjs';
 import { probeDevicePresence } from '../presence.mjs';
 import { archiveDelivery, makeOrder, readOrders, readReceipt, writeOrder } from '../outbox.mjs';
@@ -39,7 +39,9 @@ function removePending(directory, fact, { waiting = false, onlyIdle = false, los
     if (order.pr !== fact.pr || readReceipt(directory, order.id)) continue;
     if (order.type === 'archive_follower') continue;
     if (order.type === 'stop_and_notify' && MANAGED.has(fact.classification)) continue;
-    if (order.type === 'pause_original' && MANAGED.has(fact.classification)) continue;
+    const isPauseTimeoutNotify = order.type === 'notify_human' && order.payload?.retryRoot
+      && orders.find(({ id }) => id === order.payload.retryRoot)?.type === 'pause_original';
+    if ((order.type === 'pause_original' || isPauseTimeoutNotify) && MANAGED.has(fact.classification)) continue;
     if (waiting && order.type === 'nudge' && order.payload?.dedupeKey?.startsWith('wait:nudge:')) continue;
     if (waiting && isFollowerRecoveryOrder(order, lostFollowerOrder)) continue;
     if (waiting && order.type === 'notify_human' && order.payload?.retryRoot
@@ -156,15 +158,14 @@ async function cleanupClosedMissing({ profile, client, facts, dryRun, now, log }
 }
 
 async function evaluatePauseOnly({ directory, profile, pr, repo, head, classification, state, follower, now, probeDevice }) {
-  if (state?.halted === true || state?.classification === '不管') return;
+  if (state?.halted === true || classification === '不管' || state?.classification === '不管') return;
   if (follower?.takeover !== true || !follower.original?.device || follower.original_paused_at) return;
   if (!/^[a-f0-9]{40}$/.test(head ?? '')) return;
   const orders = readOrders(directory);
   const receipts = new Set(orders.filter((order) => readReceipt(directory, order.id)).map((order) => order.id));
   const originalPresence = probeDevice(follower.original.device).state;
-  const actions = decideCoverage({
-    fact: { pr, repo, head, classification },
-    state, follower, orders, receipts, now, originalPresence,
+  const actions = decidePauseOnly({
+    pr, head, state, follower, orders, receipts, now, originalPresence,
     settings: mergeCoverageSettings(profile, repo),
   });
   await emitActions({ directory, pr, head, follower, actions, now });

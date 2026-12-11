@@ -41,10 +41,10 @@ function receiptFollower(order, flags, at) {
   }
   if (order.type === 'check_follower' && ['online', 'offline'].includes(flags.result) && previous) {
     if (flags.result === 'online') {
-      const { online_rechecked_at: _staleRecheck, ...rest } = previous;
+      const { online_rechecked_at: _staleRecheck, probe_rechecked_at: _staleProbe, ...rest } = previous;
       if (previous.status === 'online') {
         return writeFollower(order.stateDir, order.pr, {
-          ...rest, status: 'online', offline_at: null, online_rechecked_at: at,
+          ...rest, status: 'online', offline_at: null, online_rechecked_at: at, probe_rechecked_at: at,
           online_at: previous.online_at ?? at, last_activity_at: previous.last_activity_at ?? at,
         });
       }
@@ -78,6 +78,7 @@ function receiptFollower(order, flags, at) {
     const original = previous?.original ?? previous;
     const {
       online_rechecked_at: _staleRecheck,
+      probe_rechecked_at: _staleProbe,
       original_pause_checked_at: _stalePauseCheck,
       ...rest
     } = previous ?? {};
@@ -90,7 +91,7 @@ function receiptFollower(order, flags, at) {
     });
   }
   if (order.type === 'takeover' && flags.result === 'online' && previous) {
-    const { online_rechecked_at: _staleRecheck, ...rest } = previous;
+    const { online_rechecked_at: _staleRecheck, probe_rechecked_at: _staleProbe, ...rest } = previous;
     return writeFollower(order.stateDir, order.pr, { ...rest, status: 'online', online_at: at, offline_at: null });
   }
   if (order.type === 'pause_original' && flags.result === 'delivered' && previous) {

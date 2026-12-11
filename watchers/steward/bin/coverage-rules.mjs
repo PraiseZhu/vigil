@@ -2,7 +2,7 @@ const DEFAULTS = Object.freeze({
   stallMinutes: 5,
   offlineTakeoverMinutes: 15,
   takeoverLeadMinutes: 5,
-  onlineRecheckMinutes: 6,
+  onlineRecheckMinutes: 5,
   pauseRetryMinutes: 2,
   nudgeMinutes: 30,
   notifyMinutes: 60,
@@ -121,7 +121,10 @@ function retryActions({ orders, receipts, pr, head, now, settings }) {
   const actions = [];
   for (const [root, order] of groups) {
     if (settled.has(root) || order.delivered !== true) continue;
-    const elapsed = minutesSince(order.payload?.retryStartedAt ?? order.created_at, now);
+    const baseStarted = order.payload?.retryStartedAt ?? order.created_at;
+    const dueAt = order.type === 'takeover' ? order.payload?.takeover_due_at : null;
+    const retryOrigin = dueAt && (timestamp(dueAt) ?? 0) > (timestamp(baseStarted) ?? 0) ? dueAt : baseStarted;
+    const elapsed = minutesSince(retryOrigin, now);
     const attempt = Math.max(1, sequence(order));
     if (elapsed >= settings.timeoutMinutes) {
       const dedupeKey = `notify:timeout:${root}`;
@@ -141,7 +144,7 @@ function retryActions({ orders, receipts, pr, head, now, settings }) {
           dedupeKey,
           reason: `${order.type} ${settings.retryMinutes * attempt} 分钟未收到回执，重发第 ${nextAttempt} 次`,
           payload: { ...order.payload, retryRoot: root, attempt: nextAttempt,
-            retryStartedAt: order.payload?.retryStartedAt ?? order.created_at },
+            retryStartedAt: retryOrigin },
         });
       }
     }
@@ -213,6 +216,22 @@ export function decidePauseOriginal({
   return [];
 }
 
+export function decidePauseOnly({
+  pr, head, state = {}, follower = null, orders = [], receipts = new Set(), now = new Date(),
+  originalPresence, presenceAvailable = false, settings: overrides = {},
+} = {}) {
+  const settings = { ...DEFAULTS, ...overrides };
+  const normalizedHead = (head ?? state?.head ?? '').toLowerCase();
+  if (state?.halted === true || !pr || !/^[a-f0-9]{40}$/.test(normalizedHead)) return [];
+  const pauseRetryOrders = orders.filter((order) => order.type === 'pause_original'
+    || (order.type === 'notify_human' && order.payload?.retryRoot
+      && orders.find(({ id }) => id === order.payload.retryRoot)?.type === 'pause_original'));
+  return [
+    ...retryActions({ orders: pauseRetryOrders, receipts, pr, head: normalizedHead, now, settings }),
+    ...decidePauseOriginal({ pr, head: normalizedHead, follower, orders, receipts, now, originalPresence, presenceAvailable, settings }),
+  ];
+}
+
 export function decideCoverage({
   fact, state = {}, follower = null, orders = [], receipts = new Set(), now = new Date(),
   settings: overrides = {}, presenceAvailable = false, originalPresence, followerPresence = 'online',
@@ -225,13 +244,7 @@ export function decideCoverage({
   const repair = fact?.classification === '要修';
   const waiting = ['要修', '等待中'].includes(fact?.classification) && (fact.waitReasons?.length ?? 0) > 0;
   if (!repair && !waiting) {
-    const pauseRetryOrders = orders.filter((order) => order.type === 'pause_original'
-      || (order.type === 'notify_human' && order.payload?.retryRoot
-        && orders.find(({ id }) => id === order.payload.retryRoot)?.type === 'pause_original'));
-    return [
-      ...retryActions({ orders: pauseRetryOrders, receipts, pr, head, now, settings }),
-      ...decidePauseOriginal({ pr, head, follower, orders, receipts, now, originalPresence, presenceAvailable, settings }),
-    ];
+    return decidePauseOnly({ pr, head, state, follower, orders, receipts, now, originalPresence, presenceAvailable, settings });
   }
 
   const waitEnded = timestamp(state.coverage?.wait_ended_at);
@@ -297,7 +310,7 @@ export function decideCoverage({
     const hasPendingCheck = hasUnsettledOrder(orders, receipts, { pr, type: 'check_follower', head });
     let recheckIssued = false;
     if (normalizedFollowerPresence === 'offline' || normalizedFollowerPresence === 'cindy_offline') {
-      const lastRecheck = timestamp(follower.online_rechecked_at);
+      const lastRecheck = timestamp(follower.probe_rechecked_at);
       if (!hasPendingCheck && (lastRecheck === null || minutesSince(lastRecheck, now) >= settings.onlineRecheckMinutes)) {
         const episode = lastRecheck ?? timestamp(follower.online_at) ?? followCycle;
         const dedupeKey = `online:check:${episode}`;

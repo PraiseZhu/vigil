@@ -327,10 +327,19 @@ test('523 presence: split host/cindy commands distinguish offline, cindy_offline
     configured: true, state: 'online', available: true, hostAvailable: true, cindyAvailable: true,
   });
 
-  // Host-only config -> host_only
+  // Host-only object config -> host_only
   const hostOnly = { presence: { commands: { ExampleDevice: { host: 'check-host' } } } };
   assert.deepEqual(probeDevicePresence({ device: 'ExampleDevice', profile: hostOnly, run: makeRun([0]) }), {
     configured: true, state: 'host_only', available: true, hostAvailable: true, cindyAvailable: null,
+  });
+
+  // Legacy single-string command -> host_only on exit 0 (never equates SSH with Cindy online), offline on failure
+  const legacySingle = { presence: { commands: { ExampleDevice: 'check-host' } } };
+  assert.deepEqual(probeDevicePresence({ device: 'ExampleDevice', profile: legacySingle, run: makeRun([0]) }), {
+    configured: true, state: 'host_only', available: true, hostAvailable: true, cindyAvailable: null,
+  });
+  assert.deepEqual(probeDevicePresence({ device: 'ExampleDevice', profile: legacySingle, run: makeRun([1]) }), {
+    configured: true, state: 'offline', available: false, hostAvailable: false, cindyAvailable: false,
   });
 
   // Unconfigured device -> unconfigured
@@ -381,36 +390,46 @@ test('523 SC1: host_only and false-alarm probe rechecks enforce frequency cap wi
   writeFollower(directory, PR, follower({ status: 'online', online_at: at(0).toISOString(), last_activity_at: at(0).toISOString() }));
   const hostOnlyProbe = () => ({ configured: true, state: 'host_only', available: true, hostAvailable: true, cindyAvailable: null });
 
-  // Before onlineRecheckMinutes (6m) -> no recheck
-  await coverage({ profile, facts: [fact()], now: () => at(5), log: () => {}, probe: hostOnlyProbe });
+  // Before onlineRecheckMinutes (5m) -> no recheck
+  await coverage({ profile, facts: [fact()], now: () => at(4), log: () => {}, probe: hostOnlyProbe });
   assert.equal(readOrders(directory).length, 0);
 
-  // At 6m -> recheck emitted
-  await coverage({ profile, facts: [fact()], now: () => at(6), log: () => {}, probe: hostOnlyProbe });
+  // At 5m -> recheck emitted (5m + 5m worst patrol cycle <= 10m SC1 budget)
+  await coverage({ profile, facts: [fact()], now: () => at(5), log: () => {}, probe: hostOnlyProbe });
   let checks = readOrders(directory).filter(({ type }) => type === 'check_follower');
   assert.equal(checks.length, 1);
 
-  // Companion says still online -> online_at & last_activity_at preserved, online_rechecked_at updated
-  await applyAck({ stateDir: directory, orderId: checks[0].id, result: 'online', now: at(6.5) });
+  // Companion says still online -> online_at & last_activity_at preserved, online_rechecked_at & probe_rechecked_at updated
+  await applyAck({ stateDir: directory, orderId: checks[0].id, result: 'online', now: at(5.5) });
   assert.equal(readFollower(directory, PR).online_at, at(0).toISOString());
   assert.equal(readFollower(directory, PR).last_activity_at, at(0).toISOString());
-  assert.equal(readFollower(directory, PR).online_rechecked_at, at(6.5).toISOString());
+  assert.equal(readFollower(directory, PR).online_rechecked_at, at(5.5).toISOString());
+  assert.equal(readFollower(directory, PR).probe_rechecked_at, at(5.5).toISOString());
 
-  // Within cooldown (12m < 6.5 + 6) -> no second recheck
-  await coverage({ profile, facts: [fact()], now: () => at(12), log: () => {}, probe: hostOnlyProbe });
+  // Within cooldown (10m < 5.5 + 5) -> no second recheck
+  await coverage({ profile, facts: [fact()], now: () => at(10), log: () => {}, probe: hostOnlyProbe });
   assert.equal(readOrders(directory).filter(({ type }) => type === 'check_follower').length, 1);
 
-  // After cooldown (12.5m) -> second recheck allowed
-  await coverage({ profile, facts: [fact()], now: () => at(12.5), log: () => {}, probe: hostOnlyProbe });
+  // After cooldown (10.5m) -> second recheck allowed
+  await coverage({ profile, facts: [fact()], now: () => at(10.5), log: () => {}, probe: hostOnlyProbe });
   checks = readOrders(directory).filter(({ type }) => type === 'check_follower');
   assert.equal(checks.length, 2);
   const pendingCheck = checks.find((item) => !readReceipt(directory, item.id));
-  await applyAck({ stateDir: directory, orderId: pendingCheck.id, result: 'online', now: at(13) });
+  await applyAck({ stateDir: directory, orderId: pendingCheck.id, result: 'online', now: at(11) });
 
   // Original 30m nudge still fires on schedule because rechecks did not reset online_at
   await coverage({ profile, facts: [fact()], now: () => at(30), log: () => {}, probe: hostOnlyProbe });
-  assert.equal(readOrders(directory).filter(({ type }) => type === 'nudge').length, 1);
+  const nudges = readOrders(directory).filter(({ type }) => type === 'nudge');
+  assert.equal(nudges.length, 1);
   assert.equal(readOrders(directory).filter(({ type }) => type === 'check_follower').length, 2);
+
+  // After nudge delivered (sets online_rechecked_at but not probe_rechecked_at), cindy_offline triggers check_follower immediately
+  await applyAck({ stateDir: directory, orderId: nudges[0].id, result: 'delivered', now: at(31) });
+  await coverage({
+    profile, facts: [fact()], now: () => at(32), log: () => {},
+    probe: () => ({ configured: true, state: 'cindy_offline', available: false, hostAvailable: true, cindyAvailable: false }),
+  });
+  assert.equal(readOrders(directory).filter(({ type }) => type === 'check_follower').length, 3);
 });
 
 test('523 SC2: nudge and forward_blocker offline receipts transition follower to offline and enter 15m takeover countdown', async (t) => {
@@ -462,22 +481,41 @@ test('523 SC3: simulated patrol cadence boundary always dispatches takeover befo
 });
 
 test('523 SC5 regression: taken-over PR emits pause_original despite partial discovery omission, unknown fact, or non-repair state', async (t) => {
-  // Case A: partial discovery omits the PR from facts (e.g. owner search failed), getPull confirms OPEN or fails
+  // Case A: partial discovery omits the PR from facts (e.g. owner search failed), getPull confirms OPEN
+  // Even after 65m elapsed with persisted classification '要修', must emit ONLY pause_original (never check_follower/nudge/notify_human/takeover)
   const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'steward-523-sc5-missing-'));
   t.after(() => fs.rmSync(dirA, { recursive: true, force: true }));
-  writePr(dirA, PR, { ...state(), classification: '要修' });
+  writePr(dirA, PR, { ...state(BASE.toISOString()), classification: '要修' });
   writeFollower(dirA, PR, follower({
-    kind: 'dedicated', takeover: true,
+    kind: 'dedicated', takeover: true, status: 'online', online_at: BASE.toISOString(),
+    takeover_at: BASE.toISOString(), last_activity_at: BASE.toISOString(),
     original: { device: 'OriginalDevice', session: 'original-session' }, original_paused_at: null,
   }));
   await coverage({
     profile: { stateDir: dirA, presence: { commands: { OriginalDevice: 'exit 0' } } },
     client: { getPull: async () => ({ state: 'OPEN' }) },
     facts: [],
-    now: () => BASE,
+    now: () => new Date(BASE.getTime() + 65 * 60_000),
     log: () => {},
   });
   assert.deepEqual(readOrders(dirA).map(({ type }) => type), ['pause_original']);
+
+  // Case A2: halted taken-over PR omitted from facts must NOT emit pause_original
+  const dirHalted = fs.mkdtempSync(path.join(os.tmpdir(), 'steward-523-sc5-halted-'));
+  t.after(() => fs.rmSync(dirHalted, { recursive: true, force: true }));
+  writePr(dirHalted, PR, { ...state(BASE.toISOString()), classification: '要修', halted: true });
+  writeFollower(dirHalted, PR, follower({
+    kind: 'dedicated', takeover: true,
+    original: { device: 'OriginalDevice', session: 'original-session' }, original_paused_at: null,
+  }));
+  await coverage({
+    profile: { stateDir: dirHalted, presence: { commands: { OriginalDevice: 'exit 0' } } },
+    client: { getPull: async () => ({ state: 'OPEN' }) },
+    facts: [],
+    now: () => new Date(BASE.getTime() + 10 * 60_000),
+    log: () => {},
+  });
+  assert.deepEqual(readOrders(dirHalted), []);
 
   // Case B: PR transitions to 等待中 / 没事 / 未知 -> still emits pause_original and preserves pending pause_original
   for (const classification of ['等待中', '没事', '等人', '未知']) {
@@ -609,4 +647,69 @@ test('523 profile validates split presence commands and global/per-repo coverage
     fs.writeFileSync(file, JSON.stringify({ ...baseConfig, coverage: { takeoverLeadMinutes: badLead } }));
     assert.throws(() => loadProfile({ file }), /coverage\.takeoverLeadMinutes/);
   }
+});
+
+test('523 P2-1/P2-3: pause_original timeout notify survives non-repair ticks and early takeover retries from takeover_due_at', async (t) => {
+  // P2-3: early-dispatched takeover (takeoverLeadMinutes = 12, created at minute 3, due at minute 15)
+  // must NOT retry before takeover_due_at + 10m (minute 25)
+  const at = (minute) => new Date(BASE.getTime() + minute * 60_000);
+  const offlineFollower = follower({ status: 'offline', offline_at: at(0).toISOString() });
+  const earlyOrder = order({
+    type: 'takeover', dedupeKey: `takeover:${at(0).getTime()}`,
+    created_at: at(3).toISOString(), delivered: true,
+    payload: {
+      dedupeKey: `takeover:${at(0).getTime()}`,
+      offline_at: at(0).toISOString(),
+      takeover_due_at: at(15).toISOString(),
+      offline_minutes: 15,
+    },
+  });
+  assert.deepEqual(decideCoverage({
+    fact: fact(), state: state(), follower: offlineFollower, orders: [earlyOrder],
+    now: at(14), settings: { takeoverLeadMinutes: 12 },
+  }), []);
+  assert.deepEqual(decideCoverage({
+    fact: fact(), state: state(), follower: offlineFollower, orders: [earlyOrder],
+    now: at(24), settings: { takeoverLeadMinutes: 12 },
+  }), []);
+  const retried = decideCoverage({
+    fact: fact(), state: state(), follower: offlineFollower, orders: [earlyOrder],
+    now: at(25), settings: { takeoverLeadMinutes: 12 },
+  });
+  assert.equal(retried.length, 1);
+  assert.equal(retried[0].type, 'takeover');
+  assert.equal(retried[0].payload.attempt, 2);
+  assert.equal(retried[0].payload.retryStartedAt, at(15).toISOString());
+
+  // P2-1: unsettled notify_human for a timed-out pause_original is preserved across 没事/等待中 ticks (not deleted & recreated)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'steward-523-p2-1-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  writePr(dir, PR, { ...state(), classification: '要修' });
+  writeFollower(dir, PR, follower({
+    kind: 'dedicated', takeover: true,
+    original: { device: 'OriginalDevice', session: 'original-session' }, original_paused_at: null,
+  }));
+  const pauseOrder = {
+    ...makeOrder({ type: 'pause_original', pr: PR, head: HEAD, dedupeKey: 'pause:original', reason: 'test',
+      created_at: at(0).toISOString(), payload: { dedupeKey: 'pause:original' } }),
+    delivered: true,
+  };
+  await writeOrder(dir, pauseOrder);
+  const timeoutNotify = {
+    ...makeOrder({ type: 'notify_human', pr: PR, head: HEAD, dedupeKey: `notify:timeout:${pauseOrder.id}`,
+      reason: 'timeout', created_at: at(30).toISOString(),
+      payload: { dedupeKey: `notify:timeout:${pauseOrder.id}`, retryRoot: pauseOrder.id, attempt: 1 } }),
+    delivered: true,
+  };
+  await writeOrder(dir, timeoutNotify);
+  const profile = { stateDir: dir, presence: { commands: { OriginalDevice: { host: 'exit 0', cindy: 'exit 0' } } } };
+  await coverage({ profile, facts: [fact({ classification: '没事', waitReasons: [] })], now: () => at(35), log: () => {} });
+  const afterCalm = readOrders(dir).filter(({ type }) => type === 'notify_human');
+  assert.equal(afterCalm.length, 1);
+  assert.equal(afterCalm[0].delivered, true);
+
+  await coverage({ profile, facts: [fact({ classification: '等待中', waitReasons: ['running_check'] })], now: () => at(40), log: () => {} });
+  const afterWait = readOrders(dir).filter(({ type }) => type === 'notify_human');
+  assert.equal(afterWait.length, 1);
+  assert.equal(afterWait[0].delivered, true);
 });
