@@ -96,18 +96,42 @@ function parseReviewTiers(value, key) {
   return { ...Object.fromEntries(entries), labelActor: labelActor?.toLowerCase() };
 }
 
+function parseCoverageTiming(coverage, key, { includeGlobalDefaults = false } = {}) {
+  const timing = {};
+  if (!includeGlobalDefaults) {
+    for (const field of ['nudgeMinutes', 'notifyMinutes', 'waitNudgeMinutes']) {
+      const minutes = Object.hasOwn(coverage, field) ? coverage[field] : COVERAGE_DEFAULTS[field];
+      if (!Number.isSafeInteger(minutes) || minutes < 1) {
+        throw new Error(`配置「${key}.${field}」必须是正整数`);
+      }
+      timing[field] = minutes;
+    }
+  }
+  for (const field of ['onlineRecheckMinutes', 'pauseRetryMinutes']) {
+    if (!includeGlobalDefaults && !Object.hasOwn(coverage, field)) continue;
+    const minutes = Object.hasOwn(coverage, field) ? coverage[field] : COVERAGE_DEFAULTS[field];
+    if (!Number.isSafeInteger(minutes) || minutes < 1) {
+      throw new Error(`配置「${key}.${field}」必须是正整数`);
+    }
+    timing[field] = minutes;
+  }
+  if (includeGlobalDefaults || Object.hasOwn(coverage, 'takeoverLeadMinutes')) {
+    const lead = Object.hasOwn(coverage, 'takeoverLeadMinutes')
+      ? coverage.takeoverLeadMinutes : COVERAGE_DEFAULTS.takeoverLeadMinutes;
+    if (!Number.isSafeInteger(lead) || lead < 0 || lead >= COVERAGE_DEFAULTS.offlineTakeoverMinutes) {
+      throw new Error(`配置「${key}.takeoverLeadMinutes」必须是 0 到 ${COVERAGE_DEFAULTS.offlineTakeoverMinutes - 1} 的整数`);
+    }
+    timing.takeoverLeadMinutes = lead;
+  }
+  return timing;
+}
+
 function parsePolicy(value, key, stopAfter) {
   const policy = object(value, key);
   parseChores(object(policy.chores ?? {}, `${key}.chores`), `${key}.chores`);
   const optionalChecks = object(policy.optionalChecks ?? {}, `${key}.optionalChecks`);
   const coverage = object(policy.coverage === undefined ? {} : policy.coverage, `${key}.coverage`);
-  const timing = Object.fromEntries(['nudgeMinutes', 'notifyMinutes', 'waitNudgeMinutes'].map((field) => {
-    const minutes = Object.hasOwn(coverage, field) ? coverage[field] : COVERAGE_DEFAULTS[field];
-    if (!Number.isSafeInteger(minutes) || minutes < 1) {
-      throw new Error(`配置「${key}.coverage.${field}」必须是正整数`);
-    }
-    return [field, minutes];
-  }));
+  const timing = parseCoverageTiming(coverage, `${key}.coverage`);
   const login = policy.chores?.followerLogin;
   if (login !== undefined && (typeof login !== 'string' || !/^[a-z\d][a-z\d-]*$/i.test(login))) {
     throw new Error(`无效的配置「${key}.chores.followerLogin」`);
@@ -146,12 +170,29 @@ function parsePolicy(value, key, stopAfter) {
 function parsePresence(value) {
   const presence = object(value ?? {}, 'presence');
   const commands = object(presence.commands ?? presence, 'presence.commands');
+  const parsed = {};
   for (const [device, command] of Object.entries(commands)) {
-    if (!device.trim() || typeof command !== 'string' || !command.trim()) {
-      throw new Error('配置「presence.commands」必须是设备到非空命令的映射');
+    if (!device.trim()) {
+      throw new Error('配置「presence.commands」必须是设备到非空命令或 { host, cindy } 对象的映射');
     }
+    if (typeof command === 'string' && command.trim()) {
+      parsed[device] = command;
+      continue;
+    }
+    if (command && typeof command === 'object' && !Array.isArray(command)) {
+      const keys = Object.keys(command);
+      if (keys.every((item) => item === 'host' || item === 'cindy')
+        && typeof command.host === 'string' && command.host.trim()
+        && (command.cindy === undefined || (typeof command.cindy === 'string' && command.cindy.trim()))) {
+        parsed[device] = command.cindy === undefined
+          ? { host: command.host }
+          : { host: command.host, cindy: command.cindy };
+        continue;
+      }
+    }
+    throw new Error('配置「presence.commands」必须是设备到非空命令或 { host, cindy } 对象的映射');
   }
-  return { commands };
+  return { commands: parsed };
 }
 
 function parseInstallation(value, key, directory) {
@@ -213,6 +254,11 @@ export function loadProfile({ env = process.env, file = env.STEWARD_PROFILE, log
   const directory = path.dirname(path.resolve(file));
   const github = parseGithub(profile.github, directory);
   const guard = parseGuard(profile.guard, 'guard', DEFAULT_STOP_AFTER);
+  const coverage = parseCoverageTiming(
+    object(profile.coverage === undefined ? {} : profile.coverage, 'coverage'),
+    'coverage',
+    { includeGlobalDefaults: true },
+  );
   const rawPolicies = Object.entries(object(profile.policies ?? {}, 'policies'));
   const policies = Object.fromEntries(rawPolicies.map(([repo, policy]) => {
     if (!REPO.test(repo)) throw new Error('配置「policies」必须以 owner/repo 为键');
@@ -227,7 +273,7 @@ export function loadProfile({ env = process.env, file = env.STEWARD_PROFILE, log
     log('配置「guard」的 checkpointAfter、swapAfterRedPushes、ignoreChecks 已废弃、不再生效');
   }
   return {
-    authors, repos, excludeRepos, discoverByAuthor, policies, guard,
+    authors, repos, excludeRepos, discoverByAuthor, policies, guard, coverage,
     owners: [...new Set(owners.map((owner) => owner.toLowerCase()))],
     botScopes: [...new Set(botScopes.map((scope) => scope.toLowerCase()))],
     presence: parsePresence(profile.presence),

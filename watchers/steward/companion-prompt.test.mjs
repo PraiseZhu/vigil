@@ -74,3 +74,12 @@ test('507 SC6: notices include follower evidence and archive checks all five gat
   assert.match(gates[4], /dedicated.*标题以 `#<本 PR 号>` 开头/);
   assert.match(body, /archive_sessions.*deviceId::sessionId.*archived.*已归档或已删除.*gone.*skipped.*写原因.*失败.*failed/);
 });
+
+test('523 SC2/SC3/SC4/SC6: prompt covers early-prep takeover gate, first-step pr_card, 1m recheck, offline acks and Cindy-based pause', () => {
+  assert.match(sections.get('先了解再动手'), /第一步立即调用 `pr_card` 开启本 PR 的后台跟进定时任务并确认激活/);
+  assert.match(sections.get('新建专属会话'), /每隔 1 分钟复查一次/);
+  assert.match(sections.get('takeover'), /takeover_due_at[\s\S]*不得提前建专属会话[\s\S]*到点后立刻再用 `list_machines` 复核/);
+  assert.match(sections.get('pause_original'), /以 `list_machines` 的 Cindy 在线状态为准[\s\S]*明确离线时直接回 `offline`/);
+  assert.match(sections.get('nudge'), /list_machines.*明确离线回 `offline`/);
+  assert.match(sections.get('forward_blocker'), /list_machines.*明确离线回 `offline`/);
+});

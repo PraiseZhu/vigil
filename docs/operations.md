@@ -239,3 +239,32 @@ git -C <配置插件仓> show <backupRef>:<file>
 2. 新旧改红率均按「推送前、推送后两个提交在 GitHub 上的最终检查结果」判定（同一提交只读一次，最多 2000 个提交；缺证据、未跑完或读失败记未知、不进分母）。对比报告另列的实时快照改红率仅供参考，不参与达标判断。
 3. 核对报告的两个时段、修复推送样本数和三项达标判断，并记录两边改红率未知数。任一边读取失败或达到上限时，先核对 GitHub 读取权限和时段，再复算受影响的报告。
 4. 同时核对报告里单列的同步和停手推送。两类标签从新版本开始采集，历史观察缺字段时可能仍按修复推送计。
+
+### 在线离线接管与恢复暂停（探测与配置）
+
+1. **在线判断方式**：是否真正离线或恢复在线，始终以伙伴调用机器列表（`list_machines`）核实的结果为准，不再把 SSH 可达等同于 Cindy 在线。巡检脚本运行在受限脚本模式下读不到机器列表，因此通过 `presence.commands` 做不耗模型的本机触发探测，再由伙伴确认状态。
+2. **探测命令写法**：在常驻机仓外配置文件的 `presence.commands` 中，为每个需要监控离线与恢复暂停的设备改用拆分对象写法，分别检查主机可达与 Cindy 进程是否在跑：
+
+```json
+"presence": {
+  "commands": {
+    "ExampleDevice": {
+      "host": "ssh -o BatchMode=yes -o ConnectTimeout=3 <ssh-host> true",
+      "cindy": "ssh -o BatchMode=yes -o ConnectTimeout=3 <ssh-host> 'pgrep -x Cindy >/dev/null'"
+    }
+  }
+}
+```
+
+- 主机探测失败直接判 `offline`（不执行 `cindy` 命令、不唤醒伙伴发 `pause_original`）；主机通而 `cindy` 失败判 `cindy_offline`（在线跟进方立即触发 `check_follower`，恢复暂停保持静默不唤醒伙伴）；两项均退出 0 判 `online`。
+- 仅写旧式单字符串或省略 `cindy` 时，成功判 `host_only`：在线跟进方在要修且非等待期间每 `onlineRecheckMinutes`（默认 6 分钟）复核一次；恢复暂停发出后若伙伴查机器列表仍离线并回 `offline`，总管在 `pauseRetryMinutes`（默认 2 分钟）后重试，直到伙伴确认暂停。
+
+3. **时间预算与唤醒频率上限**：
+   - **离线接管（第 15–20 分钟）**：默认 `takeoverLeadMinutes = 5`，在 `offline_at + 10 分钟` 发出 `takeover` 并携带 `takeover_due_at = offline_at + 15 分钟`。最坏三段耗时为巡检间隔 3 分钟 + 单轮巡检 ≤ 2 分钟 + 到点后伙伴复核并建会话激活跟进定时任务 ≤ 4 分钟（通过提前预查项目/模型/PR 事实、要求新会话第一步先激活跟进定时任务以及每 1 分钟复核一次状态实现），全程在第 20 分钟前完成接管；15 分钟内恢复在线则取消接管，绝不提前建会话。
+   - **在线后离线发现（≤ 10 分钟）**：配置 `{ host, cindy }` 时在线期间零唤醒，进程或主机掉线后在下一轮巡检（≤ 4.5 分钟）内发 `check_follower`；探测与机器列表短暂不一致时按 `onlineRecheckMinutes`（默认 6 分钟）限频。仅配置单字符串探测或未配置时，每 6 分钟最多唤醒伙伴一次（最坏发现延迟 6 + 4 = 10 分钟）。`nudge`、`forward_blocker` 遇到离线可直接回 `offline` 立即转入接管计时。
+   - **恢复后暂停原跟进（≤ 10 分钟）**：整机离线或确认 Cindy 未跑时零唤醒；主机可达而 Cindy 尚未上线时按 `pauseRetryMinutes`（默认 2 分钟，受巡检周期约束约每 4 分钟一次）重试，直到 `delivered`/`gone`。从 Cindy 在机器列表上线起，最坏耗时为重试等待 2 分钟 + 巡检周期 4.5 分钟 + 伙伴执行 ≤ 2 分钟 ≤ 8.5 分钟 < 10 分钟。已接管开放 PR 在非「要修」状态或单轮发现局部出错缺席时仍会触发暂停检查。
+
+4. **常驻机上线变更清单**：
+   - 更新常驻机仓外 `profile.json`：将 `presence.commands` 中各受监控设备从单条 SSH 命令升级为 `{"host": ..., "cindy": ...}`；`coverage` 可保持默认值（`onlineRecheckMinutes: 6`、`takeoverLeadMinutes: 5`、`pauseRetryMinutes: 2`），或按需显式写入顶层 `coverage`（仓级 `policies.<repo>.coverage` 可覆写）。
+   - 同步更新常驻机上的总管源码、巡检脚本（`watchers/steward/bin/steward-script.py`）和伙伴说明（`watchers/steward/companion/PROMPT.md`）。
+   - 先跑 `STEWARD_PROFILE=<仓外配置> node watchers/steward/bin/steward.mjs tick --dry-run` 核对配置解析和探测结果无误，再恢复巡检并做离线演练验收。

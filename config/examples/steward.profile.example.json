@@ -14,7 +14,17 @@
       "example-org": { "appId": 1002, "installationId": 2002, "privateKeyFile": "keys/example-org.pem" }
     }
   },
-  "presence": { "commands": { "ExampleDevice": "false" } },
+  "coverage": {
+    "onlineRecheckMinutes": 6,
+    "takeoverLeadMinutes": 5,
+    "pauseRetryMinutes": 2
+  },
+  "presence": {
+    "commands": {
+      "ExampleDevice": "false",
+      "ExampleLaptop": { "host": "false", "cindy": "false" }
+    }
+  },
   "policies": {
     "example-org/example-repo": {
       "trustedReviewers": ["app/example-reviewer"],
