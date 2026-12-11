@@ -56,7 +56,7 @@ if (process.argv[1] === 'tick') {
 ACTIONS = {
     "ensure_follower": "查找原会话；确认跟进已开启，或按规则新建专属会话。",
     "check_follower": "核对设备、会话与跟进定时任务。",
-    "takeover": "再次确认设备仍离线；若未到 payload.takeover_due_at，先完成准备且不提前建会话，到点复核仍离线再新建专属会话。",
+    "takeover": "再次确认设备仍离线；若未到 payload.takeover_due_at，先完成准备并用不含 PR 链接的按秒辅助闹钟等待且不提前建会话；到点复核仍离线后并行建专属会话并直接绑定跟进定时任务，回读核实后回 created 并删除该辅助闹钟。",
     "pause_original": "核实原电脑在 Cindy 机器列表在线后，只暂停原设备上该 PR 的跟进任务并告知原会话；原电脑离线回 offline。",
     "nudge": "请已登记的跟进方跑一轮；核实设备明确离线时回 offline。",
     "forward_blocker": "把已核实的阻塞事实转给跟进方；核实设备明确离线时回 offline。",
