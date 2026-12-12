@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync, verify } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { calculateBaseline } from './bin/baseline-legacy.mjs';
-import { createGithubClient } from './bin/github.mjs';
+import { createGithubClient, PULL_ROW_JQ } from './bin/github.mjs';
 import { runSteward } from './bin/steward.mjs';
 import { check, connection, HEAD, pull, REPO, USER } from './fixtures/pulls.mjs';
 
@@ -13,7 +14,7 @@ const ok = (value) => ({ status: 0, stdout: JSON.stringify(value) });
 
 test('read contract: GitHub REST and GraphQL responses reach scan without writes', async () => {
   const replies = [
-    [[{ number: 1, state: 'open', draft: false, user: USER }]],
+    [{ number: 1, state: 'open', draft: false, user: USER }],
     [{ total_count: 1, incomplete_results: false, items: [
       { id: 1, number: 1, state: 'open', draft: false, user: USER, repository_url: `https://api.github.com/repos/${REPO}` },
     ] }],
@@ -33,7 +34,10 @@ test('read contract: GitHub REST and GraphQL responses reach scan without writes
         assert.deepEqual(body.variables, { owner: 'example-org', repo: 'example-repo', number: 1 });
       } else {
         assert.equal(args[5], 'GET');
-        assert.deepEqual(args.slice(6), ['--paginate', '--slurp']);
+        const expected = args[1].includes('/pulls?state=open')
+          ? ['--paginate', '--jq', PULL_ROW_JQ]
+          : ['--paginate', '--slurp'];
+        assert.deepEqual(args.slice(6), expected);
       }
       return ok(replies.shift());
     },
@@ -47,6 +51,75 @@ test('read contract: GitHub REST and GraphQL responses reach scan without writes
   assert.equal(result.prs[0].classification, '没事');
   assert.deepEqual(client.calls, ['listOpenPulls', 'searchOpenPulls', 'getPull', 'listBranchRules']);
   assert.deepEqual(replies, []);
+});
+
+test('listOpenPulls asks GitHub CLI to compact every page before buffering', async () => {
+  const calls = [];
+  const client = createGithubClient({ mode: 'gh' }, {
+    env: {},
+    run: (_binary, args) => {
+      calls.push(args);
+      return {
+        status: 0,
+        stdout: `${JSON.stringify([
+          { number: 1, state: 'open', draft: false, user: { login: 'ExampleUser', type: 'User' } },
+          { number: 2, state: 'open', draft: true, user: { login: 'example-qa[bot]', type: 'Bot' } },
+        ])}\n${JSON.stringify([
+          { number: 3, state: 'open', draft: false, user: { login: 'ExampleUser', type: 'User' } },
+        ])}\n`,
+      };
+    },
+  });
+
+  assert.deepEqual(await client.listOpenPulls(REPO), [
+    { repo: REPO, number: 1, state: 'open', draft: false, author: { login: 'ExampleUser', type: 'User' } },
+    { repo: REPO, number: 2, state: 'open', draft: true, author: { login: 'example-qa[bot]', type: 'Bot' } },
+    { repo: REPO, number: 3, state: 'open', draft: false, author: { login: 'ExampleUser', type: 'User' } },
+  ]);
+  assert.deepEqual(calls[0].slice(6), [
+    '--paginate', '--jq', PULL_ROW_JQ,
+  ]);
+});
+
+test('listOpenPulls jq keeps the nested REST author fields', () => {
+  const result = spawnSync('jq', ['-c', PULL_ROW_JQ], {
+    input: JSON.stringify([{ number: 7, state: 'open', draft: false,
+      user: { login: 'ExampleUser', type: 'User' }, title: 'ignored' }]),
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0);
+  assert.deepEqual(JSON.parse(result.stdout), [{
+    number: 7, state: 'open', draft: false, user: { login: 'ExampleUser', type: 'User' },
+  }]);
+});
+
+test('listOpenPulls accepts a single jq page without slurp', async () => {
+  const client = createGithubClient({ mode: 'gh' }, {
+    env: {},
+    run: () => ({
+      status: 0,
+      stdout: JSON.stringify([{ number: 1, state: 'open', draft: false, user: USER }]),
+    }),
+  });
+  assert.deepEqual(await client.listOpenPulls(REPO), [
+    { repo: REPO, number: 1, state: 'open', draft: false, author: USER },
+  ]);
+});
+
+test('listOpenPulls accepts an empty jq page without slurp', async () => {
+  const client = createGithubClient({ mode: 'gh' }, {
+    env: {},
+    run: () => ({ status: 0, stdout: '[]\n' }),
+  });
+  assert.deepEqual(await client.listOpenPulls(REPO), []);
+});
+
+test('listOpenPulls keeps truncated page output observable', async () => {
+  const client = createGithubClient({ mode: 'gh' }, {
+    env: {},
+    run: () => ({ status: 0, stdout: '[{"number":1,"state":"open"}\n' }),
+  });
+  await assert.rejects(client.listOpenPulls(REPO), { message: 'listOpenPulls: invalid GitHub response' });
 });
 
 test('GitHub errors and truncated search are observable without leaking raw diagnostics', async () => {
@@ -131,8 +204,10 @@ test('507 SC3/SC4: owner search uses complete pages, scoped robots and canonical
   ];
   const client = createGithubClient({ mode: 'gh' }, { env: {}, run: (_binary, args) => {
     const endpoint = args[1];
-    if (!endpoint.startsWith('search/')) return ok([endpoint.startsWith(`repos/${REPO}/`)
-      ? [found[1]] : [found[2], found[4]]]);
+    if (!endpoint.startsWith('search/')) {
+      const rows = endpoint.startsWith(`repos/${REPO}/`) ? [found[1]] : [found[2], found[4]];
+      return { status: 0, stdout: `${JSON.stringify(rows)}\n` };
+    }
     const query = new URLSearchParams(endpoint.split('?')[1]).get('q');
     queries.push(query);
     assert.deepEqual(args.slice(6), ['--paginate', '--slurp']);
