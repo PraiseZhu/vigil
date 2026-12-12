@@ -33,7 +33,10 @@ test('read contract: GitHub REST and GraphQL responses reach scan without writes
         assert.deepEqual(body.variables, { owner: 'example-org', repo: 'example-repo', number: 1 });
       } else {
         assert.equal(args[5], 'GET');
-        assert.deepEqual(args.slice(6), ['--paginate', '--slurp']);
+        const expected = args[1].includes('/pulls?state=open')
+          ? ['--paginate', '--jq', '[.[] | {number, state, draft, user: {login, type}}]']
+          : ['--paginate', '--slurp'];
+        assert.deepEqual(args.slice(6), expected);
       }
       return ok(replies.shift());
     },
@@ -47,6 +50,42 @@ test('read contract: GitHub REST and GraphQL responses reach scan without writes
   assert.equal(result.prs[0].classification, '没事');
   assert.deepEqual(client.calls, ['listOpenPulls', 'searchOpenPulls', 'getPull', 'listBranchRules']);
   assert.deepEqual(replies, []);
+});
+
+test('listOpenPulls asks GitHub CLI to compact every page before buffering', async () => {
+  const calls = [];
+  const client = createGithubClient({ mode: 'gh' }, {
+    env: {},
+    run: (_binary, args) => {
+      calls.push(args);
+      return {
+        status: 0,
+        stdout: `${JSON.stringify([
+          { number: 1, state: 'open', draft: false, user: { login: 'ExampleUser', type: 'User' } },
+          { number: 2, state: 'open', draft: true, user: { login: 'example-qa[bot]', type: 'Bot' } },
+        ])}\n${JSON.stringify([
+          { number: 3, state: 'open', draft: false, user: { login: 'ExampleUser', type: 'User' } },
+        ])}\n`,
+      };
+    },
+  });
+
+  assert.deepEqual(await client.listOpenPulls(REPO), [
+    { repo: REPO, number: 1, state: 'open', draft: false, author: { login: 'ExampleUser', type: 'User' } },
+    { repo: REPO, number: 2, state: 'open', draft: true, author: { login: 'example-qa[bot]', type: 'Bot' } },
+    { repo: REPO, number: 3, state: 'open', draft: false, author: { login: 'ExampleUser', type: 'User' } },
+  ]);
+  assert.deepEqual(calls[0].slice(6), [
+    '--paginate', '--jq', '[.[] | {number, state, draft, user: {login, type}}]',
+  ]);
+});
+
+test('listOpenPulls keeps truncated page output observable', async () => {
+  const client = createGithubClient({ mode: 'gh' }, {
+    env: {},
+    run: () => ({ status: 0, stdout: '[{"number":1,"state":"open"}\n' }),
+  });
+  await assert.rejects(client.listOpenPulls(REPO), { message: 'listOpenPulls: invalid GitHub response' });
 });
 
 test('GitHub errors and truncated search are observable without leaking raw diagnostics', async () => {

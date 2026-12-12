@@ -111,6 +111,52 @@ function pullRow(data, repo) {
   return { repo, number: data.number, state: data.state, draft: data.draft, author: data.user };
 }
 
+function parseJsonDocuments(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    const documents = [];
+    let offset = 0;
+    while (offset < text.length) {
+      while (/\s/.test(text[offset] ?? '')) offset += 1;
+      if (offset >= text.length) break;
+      const start = offset;
+      let depth = 0;
+      let quoted = false;
+      let escaped = false;
+      for (; offset < text.length; offset += 1) {
+        const character = text[offset];
+        if (quoted) {
+          if (escaped) escaped = false;
+          else if (character === '\\') escaped = true;
+          else if (character === '"') quoted = false;
+          continue;
+        }
+        if (character === '"') {
+          quoted = true;
+          continue;
+        }
+        if (character === '{' || character === '[') depth += 1;
+        else if (character === '}' || character === ']') {
+          depth -= 1;
+          if (depth === 0) {
+            offset += 1;
+            break;
+          }
+        }
+      }
+      if (depth !== 0 || quoted) throw new Error('incomplete JSON document');
+      try {
+        documents.push(JSON.parse(text.slice(start, offset)));
+      } catch {
+        throw new Error('invalid JSON document');
+      }
+    }
+    if (!documents.length) throw new Error('empty JSON response');
+    return documents;
+  }
+}
+
 function jwt(config) {
   const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
   const now = Math.floor(Date.now() / 1000);
@@ -146,7 +192,9 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     }
   }
 
-  async function api(method, endpoint, { repo, paginate = false, body, verb = 'GET', appOnly = false, requireApp = false } = {}) {
+  async function api(method, endpoint, {
+    repo, paginate = false, jq, body, verb = 'GET', appOnly = false, requireApp = false,
+  } = {}) {
     calls.push(method);
     const childEnv = { ...env, GH_PROMPT_DISABLED: '1' };
     const app = appForRepo(config, repo);
@@ -155,7 +203,9 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     }
     if (app) childEnv.GH_TOKEN = await appToken(app);
     const args = ['api', endpoint, '--hostname', HOST, '--method', verb];
-    if (paginate) args.push('--paginate', '--slurp');
+    if (paginate) args.push('--paginate');
+    if (paginate && !jq) args.push('--slurp');
+    if (jq) args.push('--jq', jq);
     if (body) args.push('--input', '-');
     const result = run('gh', args, {
       env: childEnv,
@@ -173,7 +223,7 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     }
     if (!result.stdout?.trim() && ['POST', 'PATCH', 'PUT'].includes(verb) && endpoint !== 'graphql') return null;
     let data;
-    try { data = JSON.parse(result.stdout); }
+    try { data = parseJsonDocuments(result.stdout); }
     catch { throw new Error(`${method}: invalid GitHub response`); }
     if (endpoint === 'graphql' && (data?.errors?.length || !data?.data)) {
       throw new Error(`${method}: GitHub GraphQL response incomplete`);
@@ -181,8 +231,8 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     return endpoint === 'graphql' ? data.data : data;
   }
 
-  async function pages(method, repo, endpoint) {
-    return asPages(await api(method, endpoint, { repo, paginate: true }), method);
+  async function pages(method, repo, endpoint, options = {}) {
+    return asPages(await api(method, endpoint, { repo, paginate: true, ...options }), method);
   }
 
   async function commitParents(method, repo, sha) {
@@ -214,7 +264,9 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
       return (await api('viewer', 'graphql', { verb: 'POST', body: { query: 'query { viewer { login } }' } })).viewer;
     },
     async listOpenPulls(repo) {
-      const rows = await pages('listOpenPulls', repo, `${repoPath(repo)}/pulls?state=open&per_page=100`);
+      const rows = await pages('listOpenPulls', repo, `${repoPath(repo)}/pulls?state=open&per_page=100`, {
+        jq: '[.[] | {number, state, draft, user: {login, type}}]',
+      });
       return rows.map((row) => pullRow(row, repo));
     },
     searchOpenPulls(author) {
