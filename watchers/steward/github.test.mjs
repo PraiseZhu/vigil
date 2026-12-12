@@ -93,6 +93,14 @@ test('listOpenPulls accepts a single jq page without slurp', async () => {
   ]);
 });
 
+test('listOpenPulls accepts an empty jq page without slurp', async () => {
+  const client = createGithubClient({ mode: 'gh' }, {
+    env: {},
+    run: () => ({ status: 0, stdout: '[]\n' }),
+  });
+  assert.deepEqual(await client.listOpenPulls(REPO), []);
+});
+
 test('listOpenPulls keeps truncated page output observable', async () => {
   const client = createGithubClient({ mode: 'gh' }, {
     env: {},
@@ -183,8 +191,10 @@ test('507 SC3/SC4: owner search uses complete pages, scoped robots and canonical
   ];
   const client = createGithubClient({ mode: 'gh' }, { env: {}, run: (_binary, args) => {
     const endpoint = args[1];
-    if (!endpoint.startsWith('search/')) return ok([endpoint.startsWith(`repos/${REPO}/`)
-      ? [found[1]] : [found[2], found[4]]]);
+    if (!endpoint.startsWith('search/')) {
+      const rows = endpoint.startsWith(`repos/${REPO}/`) ? [found[1]] : [found[2], found[4]];
+      return { status: 0, stdout: `${JSON.stringify(rows)}\n` };
+    }
     const query = new URLSearchParams(endpoint.split('?')[1]).get('q');
     queries.push(query);
     assert.deepEqual(args.slice(6), ['--paginate', '--slurp']);

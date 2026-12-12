@@ -111,50 +111,47 @@ function pullRow(data, repo) {
   return { repo, number: data.number, state: data.state, draft: data.draft, author: data.user };
 }
 
-function parseJsonDocuments(text) {
-  try {
-    return JSON.parse(text);
-  } catch {
-    const documents = [];
-    let offset = 0;
-    while (offset < text.length) {
-      while (/\s/.test(text[offset] ?? '')) offset += 1;
-      if (offset >= text.length) break;
-      const start = offset;
-      let depth = 0;
-      let quoted = false;
-      let escaped = false;
-      for (; offset < text.length; offset += 1) {
-        const character = text[offset];
-        if (quoted) {
-          if (escaped) escaped = false;
-          else if (character === '\\') escaped = true;
-          else if (character === '"') quoted = false;
-          continue;
-        }
-        if (character === '"') {
-          quoted = true;
-          continue;
-        }
-        if (character === '{' || character === '[') depth += 1;
-        else if (character === '}' || character === ']') {
-          depth -= 1;
-          if (depth === 0) {
-            offset += 1;
-            break;
-          }
-        }
+function parseJsonDocuments(text, { multiple = false } = {}) {
+  if (!multiple) return JSON.parse(text);
+  const documents = [];
+  let offset = 0;
+  while (offset < text.length) {
+    while (/\s/.test(text[offset] ?? '')) offset += 1;
+    if (offset >= text.length) break;
+    const start = offset;
+    let depth = 0;
+    let quoted = false;
+    let escaped = false;
+    for (; offset < text.length; offset += 1) {
+      const character = text[offset];
+      if (quoted) {
+        if (escaped) escaped = false;
+        else if (character === '\\') escaped = true;
+        else if (character === '"') quoted = false;
+        continue;
       }
-      if (depth !== 0 || quoted) throw new Error('incomplete JSON document');
-      try {
-        documents.push(JSON.parse(text.slice(start, offset)));
-      } catch {
-        throw new Error('invalid JSON document');
+      if (character === '"') {
+        quoted = true;
+        continue;
+      }
+      if (character === '{' || character === '[') depth += 1;
+      else if (character === '}' || character === ']') {
+        depth -= 1;
+        if (depth === 0) {
+          offset += 1;
+          break;
+        }
       }
     }
-    if (!documents.length) throw new Error('empty JSON response');
-    return documents;
+    if (depth !== 0 || quoted) throw new Error('incomplete JSON document');
+    try {
+      documents.push(JSON.parse(text.slice(start, offset)));
+    } catch {
+      throw new Error('invalid JSON document');
+    }
   }
+  if (!documents.length) throw new Error('empty JSON response');
+  return documents;
 }
 
 function jwt(config) {
@@ -223,7 +220,7 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     }
     if (!result.stdout?.trim() && ['POST', 'PATCH', 'PUT'].includes(verb) && endpoint !== 'graphql') return null;
     let data;
-    try { data = parseJsonDocuments(result.stdout); }
+    try { data = parseJsonDocuments(result.stdout, { multiple: Boolean(jq) }); }
     catch { throw new Error(`${method}: invalid GitHub response`); }
     if (endpoint === 'graphql' && (data?.errors?.length || !data?.data)) {
       throw new Error(`${method}: GitHub GraphQL response incomplete`);
@@ -232,11 +229,7 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
   }
 
   async function pages(method, repo, endpoint, options = {}) {
-    const response = await api(method, endpoint, { repo, paginate: true, ...options });
-    const pages = options.jq && (!response.length || !response.every(Array.isArray))
-      ? [response]
-      : response;
-    return asPages(pages, method);
+    return asPages(await api(method, endpoint, { repo, paginate: true, ...options }), method);
   }
 
   async function commitParents(method, repo, sha) {
