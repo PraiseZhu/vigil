@@ -232,7 +232,11 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
   }
 
   async function pages(method, repo, endpoint, options = {}) {
-    return asPages(await api(method, endpoint, { repo, paginate: true, ...options }), method);
+    const response = await api(method, endpoint, { repo, paginate: true, ...options });
+    const pages = options.jq && (!response.length || !response.every(Array.isArray))
+      ? [response]
+      : response;
+    return asPages(pages, method);
   }
 
   async function commitParents(method, repo, sha) {

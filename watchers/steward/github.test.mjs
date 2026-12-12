@@ -13,7 +13,7 @@ const ok = (value) => ({ status: 0, stdout: JSON.stringify(value) });
 
 test('read contract: GitHub REST and GraphQL responses reach scan without writes', async () => {
   const replies = [
-    [[{ number: 1, state: 'open', draft: false, user: USER }]],
+    [{ number: 1, state: 'open', draft: false, user: USER }],
     [{ total_count: 1, incomplete_results: false, items: [
       { id: 1, number: 1, state: 'open', draft: false, user: USER, repository_url: `https://api.github.com/repos/${REPO}` },
     ] }],
@@ -77,6 +77,19 @@ test('listOpenPulls asks GitHub CLI to compact every page before buffering', asy
   ]);
   assert.deepEqual(calls[0].slice(6), [
     '--paginate', '--jq', '[.[] | {number, state, draft, user: {login, type}}]',
+  ]);
+});
+
+test('listOpenPulls accepts a single jq page without slurp', async () => {
+  const client = createGithubClient({ mode: 'gh' }, {
+    env: {},
+    run: () => ({
+      status: 0,
+      stdout: JSON.stringify([{ number: 1, state: 'open', draft: false, user: USER }]),
+    }),
+  });
+  assert.deepEqual(await client.listOpenPulls(REPO), [
+    { repo: REPO, number: 1, state: 'open', draft: false, author: USER },
   ]);
 });
 
