@@ -6,6 +6,7 @@ import { appForRepo, REPO } from './profile.mjs';
 const HOST = 'github.com';
 const URL_ROOT = 'https://api.github.com';
 const TIMEOUT = 30_000;
+export const PULL_ROW_JQ = '[.[] | {number, state, draft, user: {login: .user.login, type: .user.type}}]';
 const PULL_QUERY = `query($owner:String!, $repo:String!, $number:Int!) {
   repository(owner:$owner, name:$repo) {
     pullRequest(number:$number) {
@@ -262,7 +263,7 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     },
     async listOpenPulls(repo) {
       const rows = await pages('listOpenPulls', repo, `${repoPath(repo)}/pulls?state=open&per_page=100`, {
-        jq: '[.[] | {number, state, draft, user: {login, type}}]',
+        jq: PULL_ROW_JQ,
       });
       return rows.map((row) => pullRow(row, repo));
     },

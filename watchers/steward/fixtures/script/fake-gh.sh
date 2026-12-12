@@ -6,7 +6,7 @@ case "$1:$2" in
     printf '%s\n' "$FIXTURE_GH_LOGIN"
     ;;
   api:repos/example-org/example-repo/pulls\?state=open\&per_page=100)
-    printf '[[]]\n'
+    printf '[]\n'
     ;;
   api:repos/unavailable-org/example-repo/pulls\?state=open\&per_page=100)
     printf 'gh: forbidden (HTTP 403)\n' >&2

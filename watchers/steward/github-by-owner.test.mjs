@@ -88,7 +88,10 @@ test('SC1–2: one tick routes reads and App chores by owner; unmatched repos st
         writes.push([endpoint, token]);
         return { status: 0, stdout: '' };
       }
-      return resource.startsWith('pulls?') ? ok([[{ number: 1, state: 'open', draft: false, user: USER }]]) : ok([[]]);
+      if (resource.startsWith('pulls?')) {
+        return { status: 0, stdout: `${JSON.stringify([{ number: 1, state: 'open', draft: false, user: USER }])}\n` };
+      }
+      return ok([[]]);
     },
   });
 

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync, verify } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { calculateBaseline } from './bin/baseline-legacy.mjs';
-import { createGithubClient } from './bin/github.mjs';
+import { createGithubClient, PULL_ROW_JQ } from './bin/github.mjs';
 import { runSteward } from './bin/steward.mjs';
 import { check, connection, HEAD, pull, REPO, USER } from './fixtures/pulls.mjs';
 
@@ -34,7 +35,7 @@ test('read contract: GitHub REST and GraphQL responses reach scan without writes
       } else {
         assert.equal(args[5], 'GET');
         const expected = args[1].includes('/pulls?state=open')
-          ? ['--paginate', '--jq', '[.[] | {number, state, draft, user: {login, type}}]']
+          ? ['--paginate', '--jq', PULL_ROW_JQ]
           : ['--paginate', '--slurp'];
         assert.deepEqual(args.slice(6), expected);
       }
@@ -76,8 +77,20 @@ test('listOpenPulls asks GitHub CLI to compact every page before buffering', asy
     { repo: REPO, number: 3, state: 'open', draft: false, author: { login: 'ExampleUser', type: 'User' } },
   ]);
   assert.deepEqual(calls[0].slice(6), [
-    '--paginate', '--jq', '[.[] | {number, state, draft, user: {login, type}}]',
+    '--paginate', '--jq', PULL_ROW_JQ,
   ]);
+});
+
+test('listOpenPulls jq keeps the nested REST author fields', () => {
+  const result = spawnSync('jq', ['-c', PULL_ROW_JQ], {
+    input: JSON.stringify([{ number: 7, state: 'open', draft: false,
+      user: { login: 'ExampleUser', type: 'User' }, title: 'ignored' }]),
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0);
+  assert.deepEqual(JSON.parse(result.stdout), [{
+    number: 7, state: 'open', draft: false, user: { login: 'ExampleUser', type: 'User' },
+  }]);
 });
 
 test('listOpenPulls accepts a single jq page without slurp', async () => {
