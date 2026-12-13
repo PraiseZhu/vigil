@@ -29,7 +29,7 @@ import { triageText } from './mivo-ci-triage.mjs';
 import { collectMivoCiSteps } from './mivo-ci.mjs';
 import { superviseCodeqlInfra, codeqlInfraCheckDue } from './mivo-codeql-infra.mjs';
 import { superviseCiSelfHeal, heldBySelfHeal, ciSelfHealCheckDue, ciStall, CI_STALL_MS, CI_STALL_NOTICE_MS } from './mivo-ci-selfheal.mjs';
-import { configuredLogin, isViewerOrWatchedBot, WATCHED_BOT_APP } from './mivo-identity.mjs';
+import { configuredLogin, isViewerOrWatchedBot, logGhAppFallbackOnce, resolveGhCommand, WATCHED_BOT_APP } from './mivo-identity.mjs';
 import { networkErrorPattern } from '../../acceptance/bin/net-errors.mjs';
 
 // 目标仓库在 import 时从 profile/env 求值；缺失时 fail-closed（不回退到任何个人默认值）。
@@ -37,7 +37,6 @@ export const REPO = requireConfig('targetRepo', {
   envVar: 'MIVO_WATCHER_TARGET_REPO',
   hint: '示例："your-org/your-repo"。',
 });
-const GH = process.env.GH_BIN ?? 'gh';
 
 export function watcherPaths(home = process.env.MIVO_WATCHER_HOME) {
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
@@ -57,33 +56,54 @@ function atomic(file, value) {
   fs.renameSync(tmp, file);
 }
 
-export function runGh(args, runner = execFileSync, timeoutMs = 12000) {
+function recoverPrChecksError(args, error) {
+  // gh reports failed/pending checks through exit 1/8 and still returns JSON.
+  if (args[0] === 'pr' && args[1] === 'checks' && [1, 8].includes(error.status)) {
+    const output = String(error.stdout ?? '');
+    if (!output.trim() && args.includes('--required') && /^no required checks reported on the .+ branch\s*$/.test(String(error.stderr ?? '').trim())) return '[]';
+    if (Array.isArray(JSON.parse(output))) return output;
+  }
+  throw error;
+}
+
+export function runGh(args, runner = execFileSync, timeoutMs = 12000, { env = process.env, repo = REPO, log } = {}) {
+  const resolved = resolveGhCommand(args, { env, repo, log });
+  const options = { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: resolved.env };
   try {
-    return runner(GH, args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+    return runner(resolved.binary, resolved.args, options);
   } catch (error) {
-    // gh reports failed/pending checks through exit 1/8 and still returns JSON.
-    if (args[0] === 'pr' && args[1] === 'checks' && [1, 8].includes(error.status)) {
-      const output = String(error.stdout ?? '');
-      if (!output.trim() && args.includes('--required') && /^no required checks reported on the .+ branch\s*$/.test(String(error.stderr ?? '').trim())) return '[]';
-      if (Array.isArray(JSON.parse(output))) return output;
+    if (resolved.usedGhApp && error?.code === 'ENOENT') {
+      logGhAppFallbackOnce(resolved.binary, resolved.fallbackBinary, log);
+      try {
+        return runner(resolved.fallbackBinary, args, { ...options, env: resolved.fallbackEnv });
+      } catch (fallbackError) {
+        return recoverPrChecksError(args, fallbackError);
+      }
     }
-    throw error;
+    return recoverPrChecksError(args, error);
   }
 }
 const gh = runGh;
 
 // Same exit-code handling as runGh, without blocking the event loop: discover collects all PRs at once.
-export function runGhAsync(args, timeoutMs = 12000, runner = execFile) {
-  return new Promise((resolve, reject) => {
-    const child = runner(GH, args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+export function runGhAsync(args, timeoutMs = 12000, runner = execFile, { env = process.env, repo = REPO, log } = {}) {
+  const resolved = resolveGhCommand(args, { env, repo, log });
+  const invoke = (binary, cmdArgs, cmdEnv, allowFallback) => new Promise((resolve, reject) => {
+    const child = runner(binary, cmdArgs, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, env: cmdEnv }, (error, stdout, stderr) => {
       if (!error) { resolve(stdout); return; }
+      if (allowFallback && error?.code === 'ENOENT') {
+        logGhAppFallbackOnce(binary, resolved.fallbackBinary, log);
+        invoke(resolved.fallbackBinary, args, resolved.fallbackEnv, false).then(resolve, reject);
+        return;
+      }
       error.stdout = stdout;
       error.stderr = stderr;
       if (typeof error.code === 'number') error.status = error.code;
-      try { resolve(runGh(args, () => { throw error; })); } catch (failure) { reject(failure); }
+      try { resolve(recoverPrChecksError(args, error)); } catch (failure) { reject(failure); }
     });
     child?.stdin?.end();
   });
+  return invoke(resolved.binary, resolved.args, resolved.env, resolved.usedGhApp);
 }
 
 const ESCAPED_REPO = REPO.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

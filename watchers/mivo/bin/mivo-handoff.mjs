@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { collectPrOwnershipSync } from './mivo-pr-snapshot.mjs';
-import { configuredLogin, isSameAuthor, isWatchedBotAuthor } from './mivo-identity.mjs';
+import { configuredLogin, isSameAuthor, isWatchedBotAuthor, logGhAppFallbackOnce, resolveGhCommand } from './mivo-identity.mjs';
 
 const same = (a, b) => typeof a === 'string' && a.length > 0 && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
@@ -75,8 +75,18 @@ export function implicitHandoff(pr) {
   return isCurrentHandoff(receipt, pr) ? receipt : null;
 }
 
-function gh(args) {
-  return execFileSync(process.env.GH_BIN ?? 'gh', args, { encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024 });
+export function runHandoffGh(args, { repo = null, env = process.env, runner = execFileSync, log } = {}) {
+  const resolved = resolveGhCommand(args, { env, repo, log });
+  const options = { encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024, env: resolved.env };
+  try {
+    return runner(resolved.binary, resolved.args, options);
+  } catch (error) {
+    if (resolved.usedGhApp && error?.code === 'ENOENT') {
+      logGhAppFallbackOnce(resolved.binary, resolved.fallbackBinary, log);
+      return runner(resolved.fallbackBinary, args, { ...options, env: resolved.fallbackEnv });
+    }
+    throw error;
+  }
 }
 
 function sameOwnership(before, after) {
@@ -85,12 +95,13 @@ function sameOwnership(before, after) {
     && before.headRefOid === after.headRefOid && before.releaseEpoch === after.releaseEpoch;
 }
 
-export function runHandoff({ command, repo, number, expectedHead, ghFn = gh, login = configuredLogin() }) {
+export function runHandoff({ command, repo, number, expectedHead, ghFn, login = configuredLogin() }) {
+  const runGh = ghFn ?? ((args) => runHandoffGh(args, { repo }));
   requireValue(['inspect', 'handoff', 'reclaim'].includes(command), 'command must be inspect, handoff or reclaim');
   requireValue(typeof repo === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)
     && Number.isSafeInteger(number) && number > 0, 'valid --repo and --pr are required');
   const account = { login, type: 'User' };
-  const read = () => collectPrOwnershipSync({ pr: { repo, number }, ghFn });
+  const read = () => collectPrOwnershipSync({ pr: { repo, number }, ghFn: runGh });
   const before = read();
   const authorAuthorized = human(account) && same(account.login, before.author.login);
   if (expectedHead !== undefined) {
@@ -98,7 +109,7 @@ export function runHandoff({ command, repo, number, expectedHead, ghFn = gh, log
     requireValue(same(expectedHead, before.headRefOid), 'PR head changed since the caller checked its gate');
   }
   const comments = () => {
-    const pages = parse(ghFn(['api', `repos/${repo}/issues/${number}/comments?per_page=100`, '--paginate', '--slurp']));
+    const pages = parse(runGh(['api', `repos/${repo}/issues/${number}/comments?per_page=100`, '--paginate', '--slurp']));
     requireValue(Array.isArray(pages) && pages.every(Array.isArray), 'incomplete comments response');
     return pages.flat();
   };
@@ -115,7 +126,7 @@ export function runHandoff({ command, repo, number, expectedHead, ghFn = gh, log
   requireValue(authorAuthorized, 'authenticated account must be the PR author');
   requireValue(before.state === 'OPEN' && before.sameRepository, 'PR must be OPEN and from the same repository');
   if (command === 'reclaim') {
-    if (!before.isDraft) ghFn(['pr', 'ready', String(number), '--repo', repo, '--undo']);
+    if (!before.isDraft) runGh(['pr', 'ready', String(number), '--repo', repo, '--undo']);
     const after = read();
     requireValue(after.id === before.id && after.state === 'OPEN' && after.isDraft === true
       && after.sameRepository === true && same(after.author.login, account.login), 'reclaim was not confirmed as Draft');
@@ -131,7 +142,7 @@ export function runHandoff({ command, repo, number, expectedHead, ghFn = gh, log
     head: before.headRefOid, releaseEpoch: before.releaseEpoch };
   const body = `作者已完成本轮工作并交接给 watcher，作者会话停止写入本 PR。继续修改前，先运行 reclaim 取回处理权。\n\n<!-- vigil-handoff ${JSON.stringify(payload)} -->`;
   // An unknown POST outcome is surfaced to the caller. Never automatically repeat the write.
-  const posted = parse(ghFn(['api', `repos/${repo}/issues/${number}/comments`, '--method', 'POST', '-f', `body=${body}`]));
+  const posted = parse(runGh(['api', `repos/${repo}/issues/${number}/comments`, '--method', 'POST', '-f', `body=${body}`]));
   const receipt = selectHandoff([posted], before);
   requireValue(receipt, 'posted handoff receipt is invalid; inspect the comment before retrying');
   requireValue(sameOwnership(before, read()), 'PR ownership changed after handoff; receipt is not current');

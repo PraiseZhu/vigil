@@ -1,11 +1,14 @@
 import { spawnSync } from 'node:child_process';
 import { sign } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { appForRepo, REPO } from './profile.mjs';
 
 const HOST = 'github.com';
 const URL_ROOT = 'https://api.github.com';
 const TIMEOUT = 30_000;
+const READ_TOKEN_TTL_MS = 45 * 60_000;
+export const READ_APP = 'PraiseWatch';
 export const PULL_ROW_JQ = '[.[] | {number, state, draft, user: {login: .user.login, type: .user.type}}]';
 const PULL_QUERY = `query($owner:String!, $repo:String!, $number:Int!) {
   repository(owner:$owner, name:$repo) {
@@ -163,9 +166,119 @@ function jwt(config) {
   return `${unsigned}.${signature.toString('base64url')}`;
 }
 
-export function createGithubClient(config, { env = process.env, run = spawnSync, fetchFn = fetch } = {}) {
+const GH_ROUTE_REL_SEGMENTS = ['.claude', 'skills', 'approve-exec', 'scripts', 'gh-route.mjs'];
+const PERSONAL_METHODS = new Set(['viewer', 'replyToThread', 'searchOpenPulls']);
+
+function isGhAppBin(bin) {
+  return typeof bin === 'string' && /^gh-app(?:\.[^/\\]+)?$/i.test(path.basename(bin.trim()));
+}
+
+function resolveRouteScript(env) {
+  const explicitRoute = String(env?.GH_ROUTE_BIN ?? '').trim();
+  if (explicitRoute) return explicitRoute;
+  const ghAppEnv = String(env?.GH_APP_BIN ?? '').trim();
+  const ghBinEnv = String(env?.GH_BIN ?? '').trim();
+  const appBin = ghAppEnv || (isGhAppBin(ghBinEnv) ? ghBinEnv : '');
+  if (appBin) {
+    try {
+      return path.resolve(path.dirname(fs.realpathSync(appBin)), '../gh-route.mjs');
+    } catch {
+      return path.resolve(path.dirname(appBin), '../gh-route.mjs');
+    }
+  }
+  const home = typeof env?.HOME === 'string' ? env.HOME.trim() : '';
+  return home ? path.join(home, ...GH_ROUTE_REL_SEGMENTS) : null;
+}
+
+function isReadableFile(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return false;
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function routeConfigSupports(routePath, owner, repo) {
+  let configPath;
+  try {
+    configPath = path.resolve(path.dirname(fs.realpathSync(routePath)), '../config/github-apps.json');
+  } catch {
+    return true;
+  }
+  if (!fs.existsSync(configPath)) return true;
+  let config;
+  try { config = JSON.parse(fs.readFileSync(configPath, 'utf8')); }
+  catch { return true; }
+  const repositories = config?.apps?.[READ_APP]?.repositories;
+  if (!repositories || typeof repositories !== 'object') return true;
+  const ownerKey = Object.keys(repositories).find((key) => key.toLowerCase() === String(owner).toLowerCase());
+  if (!ownerKey) return false;
+  if (repositories[ownerKey] === '*') return true;
+  if (!repo) return false;
+  return Array.isArray(repositories[ownerKey])
+    && repositories[ownerKey].some((item) => String(item).toLowerCase() === String(repo).toLowerCase());
+}
+
+function isReadRequest(method, endpoint, verb, body, { appOnly, requireApp }) {
+  if (appOnly || requireApp || PERSONAL_METHODS.has(method)) return false;
+  if (endpoint === 'graphql') {
+    return verb === 'POST' && typeof body?.query === 'string' && !/\b(?:mutation|viewer)\b/i.test(body.query);
+  }
+  return verb === 'GET';
+}
+
+export function createGithubClient(config, {
+  env = process.env, run = spawnSync, fetchFn = fetch, readToken = null, log = (line) => console.error(line),
+} = {}) {
   const calls = [];
   const tokens = new Map();
+  const readTokens = new Map();
+  const fallbackLogged = new Set();
+
+  function logFallbackOnce(key, message) {
+    if (fallbackLogged.has(key)) return;
+    fallbackLogged.add(key);
+    log(message);
+  }
+
+  async function praiseWatchToken(owner, repo) {
+    if (!owner) return null;
+    const ownerKey = String(owner).toLowerCase();
+    if (typeof readToken === 'function') {
+      const repoKey = `${ownerKey}|${repo ? String(repo).toLowerCase() : '*'}`;
+      const cached = readTokens.get(repoKey);
+      if (cached && cached.expiresAt > Date.now()) return cached.token;
+      const token = await readToken({ app: READ_APP, owner, repo });
+      const value = typeof token === 'string' && token.trim() ? token.trim() : null;
+      readTokens.set(repoKey, { token: value, expiresAt: Date.now() + READ_TOKEN_TTL_MS });
+      return value;
+    }
+    const routePath = resolveRouteScript(env);
+    if (!routePath) return null;
+    if (!isReadableFile(routePath)) {
+      logFallbackOnce(`missing:${routePath}`, `[steward-github] gh-route 不可用（${routePath}），读取退回直接调用 gh`);
+      return null;
+    }
+    if (!routeConfigSupports(routePath, owner, repo)) return null;
+    const cached = readTokens.get(ownerKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.token;
+    const minted = spawnSync(process.execPath, [routePath, 'token', '--app', READ_APP, '--owner', owner], {
+      env,
+      encoding: 'utf8',
+      timeout: TIMEOUT,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true,
+    });
+    const token = minted.status === 0 && !minted.error ? String(minted.stdout ?? '').trim() : '';
+    if (!token) {
+      logFallbackOnce(`mint:${ownerKey}`, `[steward-github] ${READ_APP} 令牌不可用（${owner}），读取退回直接调用 gh`);
+      readTokens.set(ownerKey, { token: null, expiresAt: Date.now() + READ_TOKEN_TTL_MS });
+      return null;
+    }
+    readTokens.set(ownerKey, { token, expiresAt: Date.now() + READ_TOKEN_TTL_MS });
+    return token;
+  }
 
   async function appToken(app) {
     const installation = tokens.get(app);
@@ -191,7 +304,7 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
   }
 
   async function api(method, endpoint, {
-    repo, paginate = false, jq, body, verb = 'GET', appOnly = false, requireApp = false,
+    repo, owner, paginate = false, jq, body, verb = 'GET', appOnly = false, requireApp = false,
   } = {}) {
     calls.push(method);
     const childEnv = { ...env, GH_PROMPT_DISABLED: '1' };
@@ -199,7 +312,13 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     if (!app && (requireApp || (appOnly && config.mode === 'by-owner'))) {
       throw new Error(`${method}: repository has no GitHub App installation`);
     }
-    if (app) childEnv.GH_TOKEN = await appToken(app);
+    if (app) {
+      childEnv.GH_TOKEN = await appToken(app);
+    } else if (isReadRequest(method, endpoint, verb, body, { appOnly, requireApp })) {
+      const readOwner = owner || (typeof repo === 'string' && repo.includes('/') ? repo.split('/')[0] : null);
+      const token = await praiseWatchToken(readOwner, repo);
+      if (token) childEnv.GH_TOKEN = token;
+    }
     const args = ['api', endpoint, '--hostname', HOST, '--method', verb];
     if (paginate) args.push('--paginate');
     if (paginate && !jq) args.push('--slurp');
@@ -242,9 +361,9 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
     return data.parents;
   }
 
-  async function searchPulls(method, qualifier) {
+  async function searchPulls(method, qualifier, extra = {}) {
     const query = encodeURIComponent(`is:pr is:open ${qualifier}`);
-    const pages = await api(method, `search/issues?q=${query}&per_page=100`, { paginate: true });
+    const pages = await api(method, `search/issues?q=${query}&per_page=100`, { paginate: true, ...extra });
     if (!Array.isArray(pages) || !pages.length || pages.some((page) => page?.incomplete_results !== false
       || !Number.isSafeInteger(page.total_count) || page.total_count !== pages[0].total_count || !Array.isArray(page.items))) {
       throw new Error(`${method}: incomplete search`);
@@ -271,7 +390,7 @@ export function createGithubClient(config, { env = process.env, run = spawnSync,
       return searchPulls('searchOpenPulls', `author:${author}`);
     },
     searchOpenPullsByOwner(owner) {
-      return searchPulls('searchOpenPullsByOwner', `user:${owner}`);
+      return searchPulls('searchOpenPullsByOwner', `user:${owner}`, { owner });
     },
     async getPull(repo, number) {
       const [, owner, name] = repoPath(repo).split('/');

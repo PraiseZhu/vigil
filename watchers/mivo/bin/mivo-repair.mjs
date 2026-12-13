@@ -18,7 +18,7 @@ import { acquireLock, AUTHOR_RECLAIMED, readPr, writePr } from './mivo-state.mjs
 import { optionalConfig, requireConfig } from './profile.mjs';
 import { acquireValidationSlot, runStreaming, validationConfig } from './mivo-validation-runtime.mjs';
 import { compareBaseline, verifyBaselineBinding } from './mivo-validation-baseline.mjs';
-import { configuredLogin, configuredUserId } from './mivo-identity.mjs';
+import { configuredLogin, configuredUserId, logGhAppFallbackOnce, resolveGhCommand } from './mivo-identity.mjs';
 import {
   PARSER_VERSION, canonicalRuntime, emptyFailureSet, lookupPass, parseFailureSet, publishPass, runtimeSha256,
 } from './mivo-validation-evidence.mjs';
@@ -225,9 +225,23 @@ export function command(binary, args, options = {}, runner = execFileSync) {
   }).trim();
 }
 
-function ghJson(args, ghFn = command) {
+export function runRepairGh(args, { ghFn = command, repo = REPO, env = process.env, log } = {}) {
+  if (ghFn !== command) return ghFn(env.GH_BIN ?? GH, args);
+  const resolved = resolveGhCommand(args, { env, repo, log });
+  try {
+    return command(resolved.binary, resolved.args, { env: resolved.env });
+  } catch (error) {
+    if (resolved.usedGhApp && error?.code === 'ENOENT') {
+      logGhAppFallbackOnce(resolved.binary, resolved.fallbackBinary, log);
+      return command(resolved.fallbackBinary, args, { env: resolved.fallbackEnv });
+    }
+    throw error;
+  }
+}
+
+function ghJson(args, ghFn = command, repo = REPO) {
   let raw;
-  try { raw = ghFn(GH, args); }
+  try { raw = runRepairGh(args, { ghFn, repo }); }
   catch (error) {
     // gh pr checks uses exit 1/8 for failing or pending checks while still
     // emitting the JSON payload needed for classification.
@@ -442,7 +456,7 @@ export function assertOwner({ home, taskPath, ghFn = command, ownershipFn = coll
   const keys = ['version', 'id', 'repo', 'number', 'nodeId', 'head', 'releaseEpoch', 'author'];
   if (!receipt || !entry.handoff || keys.some(key => receipt[key] !== entry.handoff[key])
     || receipt.releaseEpoch !== task.releaseEpoch) fail('handoff missing, revoked, or replaced; author must hand off again');
-  const pr = ownershipFn({ pr: { repo: task.repo, number: task.number }, ghFn: args => ghFn(GH, args) });
+  const pr = ownershipFn({ pr: { repo: task.repo, number: task.number }, ghFn: args => runRepairGh(args, { ghFn, repo: task.repo }) });
   if (!isCurrentHandoff(receipt, pr, { allowHeadChange: true })) fail('handoff no longer matches OPEN non-draft PR identity, author, or release epoch');
   if (pr.id !== task.nodeId || pr.headRefName !== task.headRefName) fail('handoff PR or branch does not match task');
   if (pr.headRefOid !== task.headRefOid) {
@@ -643,7 +657,7 @@ export function ciErrorExcerpts(task, ghFn = command) {
   const runIds = [...new Set((task.prSnapshot?.failingChecks ?? []).map((check) => workflowRunId(check?.link ?? '', task.repo)).filter(Boolean))];
   return runIds.map((runId) => {
     try {
-      const log = String(ghFn(GH, ['run', 'view', runId, '--repo', task.repo, '--log-failed']));
+      const log = String(runRepairGh(['run', 'view', runId, '--repo', task.repo, '--log-failed'], { ghFn, repo: task.repo }));
       return { runId, errors: log.split('\n').filter((line) => line.includes('##[error]')).slice(0, CI_ERROR_LINES).map((line) => line.slice(0, 400)) };
     } catch (error) {
       return { runId, error: String(error?.message ?? error).slice(0, 200) };
@@ -729,7 +743,7 @@ export function syncOrigin({ home, taskPath, key, ghFn = command, ownershipFn = 
   const feedback = task.feedback.find(item => item.key === key);
   if (!feedback) fail('sync-origin key is not task feedback');
   return syncFeedbackOrigin({ task: isSyncPr(pr) ? { ...task, syncPr: pr } : task, feedback, worktree: taskWorktree(task),
-    git: args => gitOutput(args, gitFn), gh: args => ghFn(GH, args) });
+    git: args => gitOutput(args, gitFn), gh: args => runRepairGh(args, { ghFn, repo: task.repo }) });
 }
 
 // Workers a repair round opened, as reported by the session. Consult workers are capped per head
@@ -1449,9 +1463,9 @@ export function policyCiResult(ci, head) {
   return {head, requiredGreen, policyHash:ci.policyHash, requiredChecks, optionalFailures:[], pending, missing};
 }
 function checkStatus(task, head, ghFn) {
-  const pr=ghJson(['pr','view',String(task.number),'--repo',task.repo,'--json','id,number,state,isDraft,headRefOid,baseRefOid,baseRefName'],ghFn);
+  const pr=ghJson(['pr','view',String(task.number),'--repo',task.repo,'--json','id,number,state,isDraft,headRefOid,baseRefOid,baseRefName'],ghFn,task.repo);
   if(pr.headRefOid!==head || pr.state!=='OPEN' || pr.isDraft) return policyCiResult({status:'unknown',reason:'PR changed before CI collection'},head);
-  return policyCiResult(collectMivoCiSync({pr:{...pr,repo:task.repo},ghFn:args=>ghFn(GH,args)}),head);
+  return policyCiResult(collectMivoCiSync({pr:{...pr,repo:task.repo},ghFn:args=>runRepairGh(args,{ghFn,repo:task.repo})}),head);
 }
 
 export function ciResult(ci) {
@@ -1511,7 +1525,7 @@ function retriggerRequiredCi({ paths, task, ci, ghFn, previous, sourceHead }) {
   const ciRetrigger = { sourceHead, method: 'gh-rerun', runIds, at: new Date().toISOString() };
   // Spent even if the rerun call fails: a second attempt would be a second retrigger.
   claimRetrigger(paths, task, ciRetrigger);
-  for (const runId of runIds) ghFn(GH, ['run', 'rerun', runId, '--repo', task.repo, '--failed']);
+  for (const runId of runIds) runRepairGh(['run', 'rerun', runId, '--repo', task.repo, '--failed'], { ghFn, repo: task.repo });
   return { retried: true, ciRetrigger };
 }
 
@@ -1892,7 +1906,7 @@ export function finalize({ home, taskPath, scReport, validatedHead, validationRe
   const { scs, feedbackCoverage, workers, selfReviewRecord } = loadScs(scReport, task);
   const transferred = verifySyncTransfers({ currentHead: pr.headRefOid, task: isSyncPr(pr) ? { ...task, syncPr: pr } : task, scs, worktree,
     allowedKeys: taskRepairPolicy(task).allowedFeedbackKeys,
-    git: args => gitOutput(args, gitFn), gh: args => ghFn(GH, args) });
+    git: args => gitOutput(args, gitFn), gh: args => runRepairGh(args, { ghFn, repo: task.repo }) });
   const localScs = scs.map(sc => ({ ...sc, feedbackKeys: sc.feedbackKeys.filter(key => !transferred.has(key)) }))
     .filter(sc => sc.feedbackKeys.length);
   assertDisputesAdjudicated({ scs: localScs, workers, task, fixedAfterReview: alreadyFixedProof({ worktree, validatedHead, gitFn }) });
@@ -1979,7 +1993,7 @@ export function recheck({ home, taskPath, validatedHead, ghFn = command, ownersh
   const { scs, feedbackCoverage } = validateScs(previous.scs, task);
   const worktree = taskWorktree(task);
   verifySyncTransfers({ currentHead: head, task: isSyncPr(ownership.pr) ? { ...task, syncPr: ownership.pr } : task, scs, worktree, allowedKeys: taskRepairPolicy(task).allowedFeedbackKeys,
-    git: args => gitOutput(args, gitFn), gh: args => ghFn(GH, args) });
+    git: args => gitOutput(args, gitFn), gh: args => runRepairGh(args, { ghFn, repo: task.repo }) });
   const emptyRetrigger = Boolean(previous.ciRetrigger) && isEmptyCiRetrigger(worktree, task.headRefOid, head, gitFn);
   assertTaskRepairScope(task, head, { emptyRetrigger });
   const checkout = assertWorktree(worktree, task, gitFn, originUrl);
