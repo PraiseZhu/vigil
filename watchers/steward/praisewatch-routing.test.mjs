@@ -163,3 +163,49 @@ test('steward respects github-apps.json allowlist and skips uninstalled owners o
   ]);
   assert.deepEqual(tokensByEndpoint.map(([, token]) => token), [null, null, null, FAKE_TOKEN, FAKE_TOKEN]);
 });
+
+test('steward strips inherited GH_TOKEN/GITHUB_TOKEN/GH_APP on personal, write and fallback calls in gh mode', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'steward-praisewatch-strip-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  setupFakeRoute(root);
+
+  const env = {
+    HOME: root,
+    GH_TOKEN: 'stale-app-token',
+    GITHUB_TOKEN: 'stale-github-token',
+    GH_APP: 'PraiseWatch',
+  };
+  const seen = [];
+  const client = createGithubClient({ mode: 'gh' }, {
+    env,
+    log: () => {},
+    run: (_binary, args, options) => {
+      seen.push({
+        endpoint: args[1],
+        ghToken: options.env.GH_TOKEN ?? null,
+        githubToken: options.env.GITHUB_TOKEN ?? null,
+        ghApp: options.env.GH_APP ?? null,
+      });
+      if (args[1].includes('/pulls?state=open')) return { status: 0, stdout: '[]\n' };
+      if (args[1].startsWith('search/issues?')) return ok([{ total_count: 0, incomplete_results: false, items: [] }]);
+      if (args[1] === 'graphql') return ok({ data: { viewer: { login: USER.login } } });
+      if (args[1].includes('/comments/9/replies')) return ok({ id: 10 });
+      throw new Error(`unexpected endpoint: ${args[1]}`);
+    },
+  });
+
+  await client.listOpenPulls(REPO);
+  await client.viewer();
+  await client.replyToThread(REPO, 1, 9, 'Fixed');
+  await client.searchOpenPulls(USER.login);
+
+  assert.equal(seen[0].ghToken, FAKE_TOKEN);
+  assert.equal(seen[0].githubToken, null);
+  assert.equal(seen[0].ghApp, null);
+  for (const call of seen.slice(1)) {
+    assert.equal(call.ghToken, null, `expected GH_TOKEN cleared for ${call.endpoint}`);
+    assert.equal(call.githubToken, null, `expected GITHUB_TOKEN cleared for ${call.endpoint}`);
+    assert.equal(call.ghApp, null, `expected GH_APP cleared for ${call.endpoint}`);
+  }
+  assert.equal(env.GH_TOKEN, 'stale-app-token');
+});

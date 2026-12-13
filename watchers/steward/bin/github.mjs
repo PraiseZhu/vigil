@@ -168,6 +168,13 @@ function jwt(config) {
 
 const GH_ROUTE_REL_SEGMENTS = ['.claude', 'skills', 'approve-exec', 'scripts', 'gh-route.mjs'];
 const PERSONAL_METHODS = new Set(['viewer', 'replyToThread', 'searchOpenPulls']);
+const PERSONAL_IDENTITY_METHODS = new Set(['viewer', 'replyToThread']);
+const APP_ENV_DROP = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_APP'];
+
+function stripAppTokens(targetEnv) {
+  for (const key of APP_ENV_DROP) delete targetEnv[key];
+  return targetEnv;
+}
 
 function isGhAppBin(bin) {
   return typeof bin === 'string' && /^gh-app(?:\.[^/\\]+)?$/i.test(path.basename(bin.trim()));
@@ -313,11 +320,19 @@ export function createGithubClient(config, {
       throw new Error(`${method}: repository has no GitHub App installation`);
     }
     if (app) {
+      stripAppTokens(childEnv);
       childEnv.GH_TOKEN = await appToken(app);
     } else if (isReadRequest(method, endpoint, verb, body, { appOnly, requireApp })) {
       const readOwner = owner || (typeof repo === 'string' && repo.includes('/') ? repo.split('/')[0] : null);
       const token = await praiseWatchToken(readOwner, repo);
-      if (token) childEnv.GH_TOKEN = token;
+      if (token) {
+        stripAppTokens(childEnv);
+        childEnv.GH_TOKEN = token;
+      } else if (config?.mode === 'gh' || childEnv.GH_APP) {
+        stripAppTokens(childEnv);
+      }
+    } else if (config?.mode === 'gh' || PERSONAL_IDENTITY_METHODS.has(method) || childEnv.GH_APP) {
+      stripAppTokens(childEnv);
     }
     const args = ['api', endpoint, '--hostname', HOST, '--method', verb];
     if (paginate) args.push('--paginate');
