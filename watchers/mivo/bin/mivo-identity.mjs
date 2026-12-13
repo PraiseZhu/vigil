@@ -306,7 +306,7 @@ function isRecoverablePrChecksError(args, error) {
   const status = typeof error?.status === 'number' ? error.status : (typeof error?.code === 'number' ? error.code : null);
   if (![1, 8].includes(status)) return false;
   const output = String(error?.stdout ?? '');
-  if (!output.trim() && status === 1 && /no (?:required status )?checks reported/i.test(`${output}\n${error?.stderr ?? ''}`)) {
+  if (!output.trim() && status === 1 && /no (?:required (?:status )?)?checks reported/i.test(`${output}\n${error?.stderr ?? ''}`)) {
     return true;
   }
   try {
@@ -399,10 +399,15 @@ export function resolveGhCommand(args, { env = process.env, repo = null, log = d
     };
   }
 
-  // `identity-read`: pass through `gh-app` without `--app PraiseWatch` so gh-route logs it as personal
-  // caller-identity traffic instead of rejecting it as an identity action with an explicit App.
+  // `identity-read`: pass `--app personal` to `gh-app` so gh-route unconditionally forces personalGhEnv
+  // and logs `personal` without ever minting an App token (even for full api.github.com URLs or fields
+  // gh-route's own classifier would otherwise route to an App).
+  const personalRoutedEnv = {
+    ...writeEnv,
+    ...(effectiveRepo && !env?.GH_REPO ? { GH_REPO: effectiveRepo } : {}),
+  };
   return {
-    binary: candidate, args, env: routedEnv, kind, usedGhApp: true,
+    binary: candidate, args: ['--app', 'personal', ...args], env: personalRoutedEnv, kind, usedGhApp: true,
     fallbackBinary: personalBin, fallbackEnv: writeEnv, app: 'personal',
   };
 }

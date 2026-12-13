@@ -109,7 +109,9 @@ if (args[0] === 'pr' && args[1] === 'list') {
 `);
 
   if (createGhApp) {
-    // Mirrors real gh-route.mjs: rejects --app on caller-identity commands and sets GH_TOKEN only for --app PraiseWatch.
+    // Mirrors real gh-route.mjs: `--app personal` unconditionally uses personal env without minting;
+    // `--app PraiseWatch` rejects caller-identity commands and sets GH_TOKEN; bare invocation without
+    // `--app` simulates gh-route's own default classifier routing api.github.com URLs to an App.
     writeExecutable(fakeGhApp, `#!${process.execPath}
 import { spawnSync } from 'node:child_process';
 const raw = process.argv.slice(2);
@@ -124,7 +126,7 @@ const joined = ghArgs.join(' ');
 const isCallerIdentity = (ghArgs[0] === 'pr' && ghArgs[1] === 'view' && /\\b(?:mergeable|mergeStateStatus|viewer)\\b/i.test(joined))
   || (ghArgs[0] === 'api' && ghArgs[1] === 'graphql' && /\\b(?:mergeable|mergeStateStatus|viewer|mutation)\\b/i.test(joined))
   || (ghArgs[0] === 'api' && ghArgs[1] === 'user');
-if (app && isCallerIdentity) {
+if (app && app !== 'personal' && isCallerIdentity) {
   process.stderr.write('身份动作不能指定 GitHub App\\n');
   process.exit(2);
 }
@@ -132,6 +134,9 @@ const nextEnv = { ...process.env };
 delete nextEnv.GH_TOKEN;
 delete nextEnv.GITHUB_TOKEN;
 if (app === ${JSON.stringify(READ_APP)}) nextEnv.GH_TOKEN = ${JSON.stringify(FAKE_TOKEN)};
+else if (!app && ghArgs[0] === 'api' && /^https?:\\/\\/api\\.github\\.com\\//i.test(String(ghArgs[1] ?? ''))) {
+  nextEnv.GH_TOKEN = 'wrong-default-app-token';
+}
 const res = spawnSync(${JSON.stringify(fakeGh)}, ghArgs, { env: nextEnv, stdio: 'inherit' });
 process.exit(res.status ?? 1);
 `);
@@ -375,13 +380,39 @@ test('full https://api.github.com/ URLs classify identity endpoints and extract 
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vigil-api-url-'));
   try {
-    const ghApp = path.join(root, 'gh-app');
-    writeExecutable(ghApp, '#!/bin/sh\nexit 0\n');
-    const resolved = resolveGhCommand(['api', 'https://api.github.com/repos/example-org/other-plugin/pulls'], {
-      env: { GH_BIN: ghApp, GH_PERSONAL_BIN: 'gh' },
-    });
-    assert.equal(resolved.kind, 'app-read');
-    assert.equal(resolved.env.GH_REPO, 'example-org/other-plugin');
+    const { binDir, fakeGh, fakeGhApp, logFile } = createFakeBinaries(root);
+    const env = {
+      ...process.env,
+      PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+      GH_BIN: fakeGhApp,
+      GH_PERSONAL_BIN: fakeGh,
+      GH_TOKEN: 'leaked-token',
+    };
+    const resolvedRepo = resolveGhCommand(['api', 'https://api.github.com/repos/example-org/other-plugin/pulls'], { env });
+    assert.equal(resolvedRepo.kind, 'app-read');
+    assert.deepEqual(resolvedRepo.args.slice(0, 2), ['--app', READ_APP]);
+    assert.equal(resolvedRepo.env.GH_REPO, 'example-org/other-plugin');
+
+    // identity-read must explicitly pass `--app personal` and strip GH_TOKEN so downstream gh-route
+    // never routes full api.github.com URLs or mergeStateStatus/mergeable pr views to an App.
+    const identityCommands = [
+      ['api', 'https://api.github.com/user'],
+      ['api', 'https://api.github.com/graphql', '-f', 'query=query{viewer{login}}'],
+      ['pr', 'view', '17', '--repo', REPO, '--json', 'mergeStateStatus,mergeable'],
+    ];
+    for (const cmd of identityCommands) {
+      const resolved = resolveGhCommand(cmd, { env, repo: REPO });
+      assert.equal(resolved.kind, 'identity-read');
+      assert.equal(resolved.app, 'personal');
+      assert.deepEqual(resolved.args.slice(0, 2), ['--app', 'personal']);
+      assert.equal(resolved.env.GH_TOKEN, undefined);
+      runGh(cmd, execFileSync, 12000, { env, repo: REPO });
+    }
+    const calls = readCalls(logFile);
+    assert.equal(calls.length, identityCommands.length);
+    for (const call of calls) {
+      assert.equal(call.token, null, `identity-read must execute without App token: ${call.args.join(' ')}`);
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -472,4 +503,29 @@ test('existing gh-app that errors or times out falls back to personal gh across 
   }));
   assert.equal(checksOut[0].state, 'FAILURE');
   assert.deepEqual(checksLogs, [], 'recoverable pr checks exit 1 JSON must not trigger fallback');
+
+  // 4) `gh pr checks --required` exit 1 with "no required checks reported on the 'main' branch" does NOT trigger fallback.
+  _resetGhFallbackLogForTests();
+  const noReqGhApp = path.join(root, 'noreq', 'gh-app');
+  const noReqCountFile = path.join(root, 'noreq-count.txt');
+  writeExecutable(noReqGhApp, `#!${process.execPath}
+import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(noReqCountFile)}, '1\\n');
+process.stderr.write("no required checks reported on the 'main' branch\\n");
+process.exit(1);
+`);
+  const noReqLogs = [];
+  const beforePersonalCalls = readCalls(logFile).length;
+  const noReqEnv = { ...process.env, GH_BIN: noReqGhApp, GH_PERSONAL_BIN: fakeGh };
+  const noReqSync = JSON.parse(runGh(['pr', 'checks', '17', '--repo', REPO, '--required', '--json', 'name,state'], execFileSync, 12000, {
+    env: noReqEnv, repo: REPO, log: (line) => noReqLogs.push(line),
+  }));
+  assert.deepEqual(noReqSync, []);
+  const noReqAsync = JSON.parse(await runGhAsync(['pr', 'checks', '17', '--repo', REPO, '--required', '--json', 'name,state'], 12000, undefined, {
+    env: noReqEnv, repo: REPO, log: (line) => noReqLogs.push(line),
+  }));
+  assert.deepEqual(noReqAsync, []);
+  assert.equal(fs.readFileSync(noReqCountFile, 'utf8').trim().split('\n').length, 2, 'each call should run once via gh-app');
+  assert.equal(readCalls(logFile).length, beforePersonalCalls, 'personal gh fallback must not be invoked');
+  assert.deepEqual(noReqLogs, [], 'no fallback log should be emitted for no required checks reported');
 });
