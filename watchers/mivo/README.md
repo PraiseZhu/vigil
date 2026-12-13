@@ -45,6 +45,9 @@ node --env-file=watchers/mivo/test.env --test watchers/mivo/*.test.mjs
 | `targetRepo` | `MIVO_WATCHER_TARGET_REPO` | 要盯梢的 `owner/repo` |
 | `reviewerLogin` | `MIVO_WATCHER_REVIEWER_LOGIN` | 审查流程提交 review 的 GitHub 账号（它的报告、发现问题的 review 与行内线程才被当作审查信号）。审查 App 的 bot 账号 `praisebuild[bot]`（`bin/mivo-identity.mjs` 的 `REVIEWER_BOT_LOGIN`）与它同等对待：REST 里 bot 登录名带 `[bot]`，GraphQL 的 `Bot.login` 不带，只在 `__typename` 为 `Bot` 时补后缀；名字相同的普通用户不算 |
 | `pluginRepoPath` | `MIVO_PLUGIN_REPO`（函数内手动预检，不经过 `profile.mjs` 的 fail-closed 报错路径） | 本地插件/项目工作仓的绝对路径，`mivo-repair.mjs` 建 worktree 要用 |
+| `mainRedBuildSession`（仅兜底巡检） | `MIVO_MAIN_RED_BUILD_SESSION` | 兜底巡检叫醒的 BUILD 会话地址（`<device_id>::<session_id>` 或 `<session_id>`），缺项时 `mivo-main-red.mjs` 非 0 退出 |
+| `mainRedRepo`（仅兜底巡检） | `MIVO_MAIN_RED_REPO` | 兜底巡检要检查的仓库名（`owner/repo`），缺项或格式非法时非 0 退出 |
+| `mainRedNightlyWorkflow`（仅兜底巡检） | `MIVO_MAIN_RED_NIGHTLY_WORKFLOW` | 兜底巡检要检查的 nightly 工作流文件名（如 `plugin-nightly.yml`），缺项时非 0 退出 |
 
 ### 可选项（有安全默认值）
 
@@ -321,3 +324,53 @@ node --env-file=watchers/mivo/test.env --test watchers/mivo/*.test.mjs
 回帖前和 resolve 前还会分别查询转修 PR 当前状态及最新 main，重验上述目标条件；目标改 head、回 Draft、关闭、CI 红、落后最新 main 或 diff 为空时保留原讨论串，并记录 `main-transfer-close-held` 事件。标题/正文接受明确的「把最新 main 同步进阶段分支」「同步 main 到…」「sync main into …」等正向同步声明；只提到 main、反向合入 main 或否定同步的句子不触发。文字包含否定、疑问或条件表达时，保守地不据此识别同步，包括「不要把 main 同步进阶段分支」「不要将最新 main 合并进 integration/stage」；分支组合仍是独立判据。
 
 独立检出中可运行 `node watchers/mivo/sync-origin-mutation.mjs` 重现撤修验证：脚本在 `_tmp/` 的独立副本中撤掉转修处理、撤掉 recheck 当前 HEAD 参数、撤掉 finalize 当前远端 HEAD 参数，分别确认回归失败，再确认恢复后通过，不修改原检出。
+
+## Mivo main 变红兜底巡检
+
+除 PR 盯梢器外，`bin/mivo-main-red.mjs` 与 `bin/mivo-main-red-script.py` 提供一条独立、只读的 main 分支变红兜底巡检通道：不依赖合并伙伴在线、不读取合并伙伴状态、也不对 GitHub 执行任何写操作。
+
+### 巡检与告警规则
+
+- **检查范围**：只看配置分支（默认 `main`）上最新一轮主检查工作流（默认 `checks.yml`，仅 `event=push`）和最新一轮 nightly 工作流（来自 `mainRedNightlyWorkflow`）。其他工作流或非 push 的主检查运行均忽略。
+- **提前判红**：运行结论为 `failure`、`timed_out` 或 `startup_failure`，或运行仍在进行但当前尝试中已有作业结论为上述三者之一时即判红；运行进行中且尚无失败作业时不发消息。
+- **去重与转绿**：
+  - 变红按「运行号 + 尝试号」去重，同一尝试连续多轮只发 1 次；同一运行重跑产生新尝试再次失败时会再发 1 次。
+  - 之前报过 main 变红、现在最新一轮主检查成功时，发 1 条 `[事故] Mivo main 已转绿 <8 位提交号>`，之后不再重复。
+  - 去重状态保存在 `<watcher home>/state/main-red.json`（可用 `MIVO_MAIN_RED_STATE_FILE` 覆盖），且**仅在 `sessions.dispatch` 返回成功回执后**才写入，投递失败时下一轮自动重发。
+- **只读身份**：通过 `bin/mivo-identity.mjs` 优先走 `gh-app --app PraiseWatch` 读 GitHub；`gh-app` 不存在或调用失败时退回个人 `gh`（清除 App `GH_TOKEN`），每轮只向 stderr 输出 1 行退回说明。
+
+### 配置项（fail-closed）
+
+在 `<watcher home>/config/profile.json`（或同名环境变量）中配置，缺失任一必填项时脚本非 0 退出并写明缺哪一项，不发任何消息：
+
+| profile 字段 | 环境变量 | 必填 | 默认值 / 示例 |
+|---|---|---|---|
+| `mainRedBuildSession` | `MIVO_MAIN_RED_BUILD_SESSION` | 是 | `<device_id>::<session_id>` 或 `<session_id>` |
+| `mainRedRepo` | `MIVO_MAIN_RED_REPO` | 是 | `your-org/your-plugin-repo` |
+| `mainRedNightlyWorkflow` | `MIVO_MAIN_RED_NIGHTLY_WORKFLOW` | 是 | `plugin-nightly.yml` |
+| `mainRedChecksWorkflow` | `MIVO_MAIN_RED_CHECKS_WORKFLOW` | 否 | `checks.yml` |
+| `mainRedBranch` | `MIVO_MAIN_RED_BRANCH` | 否 | `main` |
+
+`profile.json` 片段示例（真实仓名与会话地址只写在部署机配置里，不入仓）：
+
+```json
+{
+  "mainRedBuildSession": "<device_id>::<build_session_id>",
+  "mainRedRepo": "your-org/your-plugin-repo",
+  "mainRedChecksWorkflow": "checks.yml",
+  "mainRedNightlyWorkflow": "plugin-nightly.yml"
+}
+```
+
+### 建立 Cindy 脚本定时任务
+
+1. 拉取本仓最新代码到部署机，在 `<watcher home>/config/profile.json` 补齐上述字段。
+2. 在 Cindy 中新建一条 **script 模式** 定时任务：
+   - **频率**：每 5 分钟（cron `*/5 * * * *`）。
+   - **脚本入口**：`<watcher home>/bin/mivo-main-red-script.py`（或源码目录 `watchers/mivo/bin/mivo-main-red-script.py` 配合 `MIVO_WATCHER_HOME=<watcher home>`）。
+   - **权限**：授予 `sessions.dispatch`（脚本会在启动时通过 `host.capabilities` 校验）。
+3. 首次运行检查：main 当前为绿时，任务应 `success` 且不向 BUILD 发送任何消息；单独跑单测可用：
+
+```sh
+node --env-file=watchers/mivo/test.env --test watchers/mivo/main-red.test.mjs
+```
