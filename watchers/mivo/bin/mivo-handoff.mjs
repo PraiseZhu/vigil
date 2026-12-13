@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { collectPrOwnershipSync } from './mivo-pr-snapshot.mjs';
-import { configuredLogin, isSameAuthor, isWatchedBotAuthor, logGhAppFallbackOnce, resolveGhCommand } from './mivo-identity.mjs';
+import { configuredLogin, formatGhAppErrorReason, isSameAuthor, isWatchedBotAuthor, logGhAppFallbackOnce, resolveGhCommand, shouldFallbackFromGhApp } from './mivo-identity.mjs';
 
 const same = (a, b) => typeof a === 'string' && a.length > 0 && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
 const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
@@ -75,14 +75,14 @@ export function implicitHandoff(pr) {
   return isCurrentHandoff(receipt, pr) ? receipt : null;
 }
 
-export function runHandoffGh(args, { repo = null, env = process.env, runner = execFileSync, log } = {}) {
+export function runHandoffGh(args, { repo = null, env = process.env, runner = execFileSync, log, timeout = 120_000 } = {}) {
   const resolved = resolveGhCommand(args, { env, repo, log });
-  const options = { encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024, env: resolved.env };
+  const options = { encoding: 'utf8', timeout, maxBuffer: 16 * 1024 * 1024, env: resolved.env };
   try {
     return runner(resolved.binary, resolved.args, options);
   } catch (error) {
-    if (resolved.usedGhApp && error?.code === 'ENOENT') {
-      logGhAppFallbackOnce(resolved.binary, resolved.fallbackBinary, log);
+    if (resolved.usedGhApp && shouldFallbackFromGhApp(args, error)) {
+      logGhAppFallbackOnce(resolved.binary, resolved.fallbackBinary, log, formatGhAppErrorReason(error));
       return runner(resolved.fallbackBinary, args, { ...options, env: resolved.fallbackEnv });
     }
     throw error;

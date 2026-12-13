@@ -18,7 +18,7 @@ import { acquireLock, AUTHOR_RECLAIMED, readPr, writePr } from './mivo-state.mjs
 import { optionalConfig, requireConfig } from './profile.mjs';
 import { acquireValidationSlot, runStreaming, validationConfig } from './mivo-validation-runtime.mjs';
 import { compareBaseline, verifyBaselineBinding } from './mivo-validation-baseline.mjs';
-import { configuredLogin, configuredUserId, logGhAppFallbackOnce, resolveGhCommand } from './mivo-identity.mjs';
+import { configuredLogin, configuredUserId, formatGhAppErrorReason, logGhAppFallbackOnce, resolveGhCommand, shouldFallbackFromGhApp } from './mivo-identity.mjs';
 import {
   PARSER_VERSION, canonicalRuntime, emptyFailureSet, lookupPass, parseFailureSet, publishPass, runtimeSha256,
 } from './mivo-validation-evidence.mjs';
@@ -225,15 +225,17 @@ export function command(binary, args, options = {}, runner = execFileSync) {
   }).trim();
 }
 
-export function runRepairGh(args, { ghFn = command, repo = REPO, env = process.env, log } = {}) {
+export function runRepairGh(args, { ghFn = command, repo = REPO, env = process.env, log, timeout } = {}) {
   if (ghFn !== command) return ghFn(env.GH_BIN ?? GH, args);
   const resolved = resolveGhCommand(args, { env, repo, log });
+  const opts = timeout === undefined ? { env: resolved.env } : { env: resolved.env, timeout };
   try {
-    return command(resolved.binary, resolved.args, { env: resolved.env });
+    return command(resolved.binary, resolved.args, opts);
   } catch (error) {
-    if (resolved.usedGhApp && error?.code === 'ENOENT') {
-      logGhAppFallbackOnce(resolved.binary, resolved.fallbackBinary, log);
-      return command(resolved.fallbackBinary, args, { env: resolved.fallbackEnv });
+    if (resolved.usedGhApp && shouldFallbackFromGhApp(args, error)) {
+      logGhAppFallbackOnce(resolved.binary, resolved.fallbackBinary, log, formatGhAppErrorReason(error));
+      const fallbackOpts = timeout === undefined ? { env: resolved.fallbackEnv } : { env: resolved.fallbackEnv, timeout };
+      return command(resolved.fallbackBinary, args, fallbackOpts);
     }
     throw error;
   }

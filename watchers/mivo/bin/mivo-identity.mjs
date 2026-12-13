@@ -149,7 +149,7 @@ function extractApiEndpoint(args) {
       return null;
     }
     return value
-      .replace(/^https?:\/\/github\.com\//, '')
+      .replace(/^https?:\/\/(?:api\.)?github\.com\//i, '')
       .replace(/^\/+/, '')
       .replace(/\?.*$/, '')
       .replace(/\/+$/, '');
@@ -209,7 +209,7 @@ function extractRepoFromArgs(args) {
     const arg = String(args[i]);
     if (arg === '--repo' || arg === '-R') return String(args[i + 1] ?? '').trim();
     if (arg.startsWith('--repo=')) return arg.slice('--repo='.length).trim();
-    const rest = arg.match(/^\/?repos\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:\/|$|\?)/);
+    const rest = arg.match(/^(?:https?:\/\/(?:api\.)?github\.com\/)?\/?repos\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:\/|$|\?)/i);
     if (rest) return rest[1];
   }
   return '';
@@ -301,11 +301,41 @@ function defaultFallbackLog(line) {
   process.stderr.write(`${line}\n`);
 }
 
-export function logGhAppFallbackOnce(ghAppPath, fallbackBinary = 'gh', log = defaultFallbackLog) {
+function isRecoverablePrChecksError(args, error) {
+  if (!Array.isArray(args) || args[0] !== 'pr' || args[1] !== 'checks') return false;
+  const status = typeof error?.status === 'number' ? error.status : (typeof error?.code === 'number' ? error.code : null);
+  if (![1, 8].includes(status)) return false;
+  const output = String(error?.stdout ?? '');
+  if (!output.trim() && status === 1 && /no (?:required status )?checks reported/i.test(`${output}\n${error?.stderr ?? ''}`)) {
+    return true;
+  }
+  try {
+    return Array.isArray(JSON.parse(output));
+  } catch {
+    return false;
+  }
+}
+
+export function shouldFallbackFromGhApp(args, error) {
+  if (!error) return false;
+  return !isRecoverablePrChecksError(args, error);
+}
+
+export function formatGhAppErrorReason(error) {
+  if (!error) return '';
+  if (error.code === 'ETIMEDOUT' || error.killed || error.signal) return '超时';
+  if (typeof error.code === 'string' && error.code) return error.code;
+  const status = typeof error.status === 'number' ? error.status : (typeof error.code === 'number' ? error.code : null);
+  if (status !== null) return `exit ${status}`;
+  return String(error.message ?? '').split(/\r?\n/)[0].slice(0, 80);
+}
+
+export function logGhAppFallbackOnce(ghAppPath, fallbackBinary = 'gh', log = defaultFallbackLog, reason = '') {
   const key = `${ghAppPath ?? ''}->${fallbackBinary}`;
   if (fallbackLogged.has(key)) return false;
   fallbackLogged.add(key);
-  log(`[mivo-identity] gh-app 不可用（${ghAppPath}），退回直接调用 ${fallbackBinary}`);
+  const detail = reason ? `：${reason}` : '';
+  log(`[mivo-identity] gh-app 不可用（${ghAppPath}${detail}），退回直接调用 ${fallbackBinary}`);
   return true;
 }
 

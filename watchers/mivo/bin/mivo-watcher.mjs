@@ -29,7 +29,7 @@ import { triageText } from './mivo-ci-triage.mjs';
 import { collectMivoCiSteps } from './mivo-ci.mjs';
 import { superviseCodeqlInfra, codeqlInfraCheckDue } from './mivo-codeql-infra.mjs';
 import { superviseCiSelfHeal, heldBySelfHeal, ciSelfHealCheckDue, ciStall, CI_STALL_MS, CI_STALL_NOTICE_MS } from './mivo-ci-selfheal.mjs';
-import { configuredLogin, isViewerOrWatchedBot, logGhAppFallbackOnce, resolveGhCommand, WATCHED_BOT_APP } from './mivo-identity.mjs';
+import { configuredLogin, formatGhAppErrorReason, isViewerOrWatchedBot, logGhAppFallbackOnce, resolveGhCommand, shouldFallbackFromGhApp, WATCHED_BOT_APP } from './mivo-identity.mjs';
 import { networkErrorPattern } from '../../acceptance/bin/net-errors.mjs';
 
 // 目标仓库在 import 时从 profile/env 求值；缺失时 fail-closed（不回退到任何个人默认值）。
@@ -72,8 +72,8 @@ export function runGh(args, runner = execFileSync, timeoutMs = 12000, { env = pr
   try {
     return runner(resolved.binary, resolved.args, options);
   } catch (error) {
-    if (resolved.usedGhApp && error?.code === 'ENOENT') {
-      logGhAppFallbackOnce(resolved.binary, resolved.fallbackBinary, log);
+    if (resolved.usedGhApp && shouldFallbackFromGhApp(args, error)) {
+      logGhAppFallbackOnce(resolved.binary, resolved.fallbackBinary, log, formatGhAppErrorReason(error));
       try {
         return runner(resolved.fallbackBinary, args, { ...options, env: resolved.fallbackEnv });
       } catch (fallbackError) {
@@ -91,14 +91,14 @@ export function runGhAsync(args, timeoutMs = 12000, runner = execFile, { env = p
   const invoke = (binary, cmdArgs, cmdEnv, allowFallback) => new Promise((resolve, reject) => {
     const child = runner(binary, cmdArgs, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, env: cmdEnv }, (error, stdout, stderr) => {
       if (!error) { resolve(stdout); return; }
-      if (allowFallback && error?.code === 'ENOENT') {
-        logGhAppFallbackOnce(binary, resolved.fallbackBinary, log);
-        invoke(resolved.fallbackBinary, args, resolved.fallbackEnv, false).then(resolve, reject);
-        return;
-      }
       error.stdout = stdout;
       error.stderr = stderr;
       if (typeof error.code === 'number') error.status = error.code;
+      if (allowFallback && shouldFallbackFromGhApp(args, error)) {
+        logGhAppFallbackOnce(binary, resolved.fallbackBinary, log, formatGhAppErrorReason(error));
+        invoke(resolved.fallbackBinary, args, resolved.fallbackEnv, false).then(resolve, reject);
+        return;
+      }
       try { resolve(recoverPrChecksError(args, error)); } catch (failure) { reject(failure); }
     });
     child?.stdin?.end();

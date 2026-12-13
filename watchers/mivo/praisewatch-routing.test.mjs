@@ -362,3 +362,114 @@ test('mivo-handoff default transport uses PraiseWatch for reads and personal gh 
   for (const call of [...commentReads, ...timelineReads]) assert.equal(call.token, FAKE_TOKEN);
   assert.equal(commentWrites[0].token, null);
 });
+
+test('full https://api.github.com/ URLs classify identity endpoints and extract repos accurately', () => {
+  assert.equal(classifyGhCall(['api', 'https://api.github.com/user']), 'identity-read');
+  assert.equal(classifyGhCall(['api', 'https://api.github.com/user?foo=1', '-q', '.login']), 'identity-read');
+  assert.equal(classifyGhCall(['api', 'https://api.github.com/search/issues?q=is:pr']), 'identity-read');
+  assert.equal(classifyGhCall(['api', 'https://api.github.com/notifications']), 'identity-read');
+  assert.equal(classifyGhCall(['api', 'https://api.github.com/graphql', '-f', 'query=query{viewer{login}}']), 'identity-read');
+  assert.equal(classifyGhCall(['api', 'https://api.github.com/graphql', '-f', 'query=mutation{x}']), 'write');
+  assert.equal(classifyGhCall(['api', `https://api.github.com/repos/${REPO}/issues/17/comments`]), 'app-read');
+  assert.equal(classifyGhCall(['api', `https://api.github.com/repos/${REPO}/issues/17/comments`, '-f', 'body=hi']), 'write');
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vigil-api-url-'));
+  try {
+    const ghApp = path.join(root, 'gh-app');
+    writeExecutable(ghApp, '#!/bin/sh\nexit 0\n');
+    const resolved = resolveGhCommand(['api', 'https://api.github.com/repos/example-org/other-plugin/pulls'], {
+      env: { GH_BIN: ghApp, GH_PERSONAL_BIN: 'gh' },
+    });
+    assert.equal(resolved.kind, 'app-read');
+    assert.equal(resolved.env.GH_REPO, 'example-org/other-plugin');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('existing gh-app that errors or times out falls back to personal gh across runGh, runGhAsync, runRepairGh, runHandoffGh', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vigil-mivo-runtime-fallback-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { binDir, fakeGh, logFile } = createFakeBinaries(root, { createGhApp: false });
+
+  // 1) Existing gh-app that exits 2 (e.g. gh-route / agent-secret failure).
+  _resetGhFallbackLogForTests();
+  const brokenGhApp = path.join(root, 'broken', 'gh-app');
+  writeExecutable(brokenGhApp, `#!${process.execPath}\nprocess.stderr.write('gh-route: mint failed\\n'); process.exit(2);\n`);
+  const brokenLogs = [];
+  const brokenEnv = {
+    ...process.env,
+    PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+    GH_BIN: brokenGhApp,
+    GH_PERSONAL_BIN: fakeGh,
+    GH_TOKEN: 'leaked-token',
+  };
+  const syncRes = JSON.parse(runGh(['pr', 'list', '--repo', REPO, '--state', 'open', '--json', 'number'], execFileSync, 12000, {
+    env: brokenEnv, repo: REPO, log: (line) => brokenLogs.push(line),
+  }));
+  const asyncRes = JSON.parse(await runGhAsync(['pr', 'list', '--repo', REPO, '--state', 'open', '--json', 'number'], 12000, undefined, {
+    env: brokenEnv, repo: REPO, log: (line) => brokenLogs.push(line),
+  }));
+  const repairRes = runRepairGh(['run', 'view', '101', '--repo', REPO, '--log-failed'], {
+    env: brokenEnv, repo: REPO, log: (line) => brokenLogs.push(line),
+  });
+  const handoffRes = JSON.parse(runHandoffGh(['api', `repos/${REPO}/issues/17/comments?per_page=100`, '--paginate', '--slurp'], {
+    env: brokenEnv, repo: REPO, log: (line) => brokenLogs.push(line),
+  }));
+  assert.equal(syncRes.length, 1);
+  assert.equal(asyncRes.length, 1);
+  assert.match(repairRes, /fixture failure/);
+  assert.equal(handoffRes.length, 1);
+  assert.equal(brokenLogs.length, 1, 'should log fallback once across all four transports');
+  assert.match(brokenLogs[0], /exit 2/);
+
+  // 2) Existing gh-app that times out.
+  _resetGhFallbackLogForTests();
+  const slowGhApp = path.join(root, 'slow', 'gh-app');
+  writeExecutable(slowGhApp, `#!${process.execPath}\nsetTimeout(() => {}, 10_000);\n`);
+  const slowLogs = [];
+  const slowEnv = {
+    ...process.env,
+    PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+    GH_BIN: slowGhApp,
+    GH_PERSONAL_BIN: fakeGh,
+    GH_TOKEN: 'leaked-token',
+  };
+  const syncTimeoutRes = JSON.parse(runGh(['pr', 'list', '--repo', REPO, '--state', 'open', '--json', 'number'], execFileSync, 150, {
+    env: slowEnv, repo: REPO, log: (line) => slowLogs.push(line),
+  }));
+  const asyncTimeoutRes = JSON.parse(await runGhAsync(['pr', 'list', '--repo', REPO, '--state', 'open', '--json', 'number'], 150, undefined, {
+    env: slowEnv, repo: REPO, log: (line) => slowLogs.push(line),
+  }));
+  const repairTimeoutRes = runRepairGh(['run', 'view', '101', '--repo', REPO, '--log-failed'], {
+    env: slowEnv, repo: REPO, log: (line) => slowLogs.push(line), timeout: 150,
+  });
+  const handoffTimeoutRes = JSON.parse(runHandoffGh(['api', `repos/${REPO}/issues/17/comments?per_page=100`, '--paginate', '--slurp'], {
+    env: slowEnv, repo: REPO, log: (line) => slowLogs.push(line), timeout: 150,
+  }));
+  assert.equal(syncTimeoutRes.length, 1);
+  assert.equal(asyncTimeoutRes.length, 1);
+  assert.match(repairTimeoutRes, /fixture failure/);
+  assert.equal(handoffTimeoutRes.length, 1);
+  assert.equal(slowLogs.length, 1, 'should log timeout fallback once');
+  assert.match(slowLogs[0], /超时/);
+
+  // All 8 fallback executions hit personal gh directly without GH_TOKEN or --app.
+  const calls = readCalls(logFile);
+  assert.equal(calls.length, 8);
+  for (const call of calls) {
+    assert.notEqual(call.args[0], '--app');
+    assert.equal(call.token, null);
+  }
+
+  // 3) Normal `gh pr checks` exit 1/8 returning valid JSON through gh-app does NOT trigger fallback.
+  _resetGhFallbackLogForTests();
+  const checksGhApp = path.join(root, 'checks', 'gh-app');
+  writeExecutable(checksGhApp, `#!${process.execPath}\nconsole.log(JSON.stringify([{ name: 'unit', state: 'FAILURE', bucket: 'fail' }])); process.exit(1);\n`);
+  const checksLogs = [];
+  const checksOut = JSON.parse(runGh(['pr', 'checks', '17', '--repo', REPO, '--json', 'name,state,bucket'], execFileSync, 12000, {
+    env: { ...process.env, GH_BIN: checksGhApp, GH_PERSONAL_BIN: fakeGh }, repo: REPO, log: (line) => checksLogs.push(line),
+  }));
+  assert.equal(checksOut[0].state, 'FAILURE');
+  assert.deepEqual(checksLogs, [], 'recoverable pr checks exit 1 JSON must not trigger fallback');
+});
