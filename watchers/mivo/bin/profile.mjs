@@ -97,3 +97,76 @@ export function preflightSelfReviewEnabled(env = process.env) {
   if (value === false || value === 'false' || value === '0') return false;
   throw new Error(`配置「preflightSelfReview」（环境变量 MIVO_PREFLIGHT_SELF_REVIEW）必须是 true 或 false，实际是 ${JSON.stringify(value)}`);
 }
+
+const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const WORKFLOW_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.ya?ml$/i;
+
+function requireTrimmedString(key, { envVar, env, hint = '' }) {
+  const raw = requireConfig(key, { envVar, env, hint });
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`配置「${key}」（环境变量 ${envVar}）必须是非空字符串，实际是 ${JSON.stringify(raw)}`);
+  }
+  return raw.trim();
+}
+
+function validateWorkflowFile(key, envVar, raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`配置「${key}」（环境变量 ${envVar}）必须是非空工作流文件名，实际是 ${JSON.stringify(raw)}`);
+  }
+  const value = raw.trim();
+  if (value.includes('..') || !WORKFLOW_FILE_RE.test(value)) {
+    throw new Error(`配置「${key}」（环境变量 ${envVar}）必须是合法工作流文件名（如 checks.yml），实际是 ${JSON.stringify(raw)}`);
+  }
+  return value;
+}
+
+/**
+ * Mivo main 变红兜底巡检配置（fail-closed）：
+ * - 必填：BUILD 会话地址（mainRedBuildSession）、巡检仓库名（mainRedRepo）、nightly 工作流文件名（mainRedNightlyWorkflow）
+ * - 可选：主检查工作流文件名（mainRedChecksWorkflow，默认 checks.yml）、巡检分支（mainRedBranch，默认 main）
+ */
+export function mainRedConfig(env = process.env) {
+  const buildSession = requireTrimmedString('mainRedBuildSession', {
+    envVar: 'MIVO_MAIN_RED_BUILD_SESSION',
+    env,
+    hint: '填入 BUILD 主会话地址（例如 <device_id>::<session_id> 或 <session_id>）。',
+  });
+  const repo = requireTrimmedString('mainRedRepo', {
+    envVar: 'MIVO_MAIN_RED_REPO',
+    env,
+    hint: '填入要巡检的仓库名（格式 owner/repo）。',
+  });
+  if (!REPO_NAME_RE.test(repo)) {
+    throw new Error(`配置「mainRedRepo」（环境变量 MIVO_MAIN_RED_REPO）格式须为 owner/repo，实际是 ${JSON.stringify(repo)}`);
+  }
+  const nightlyWorkflow = validateWorkflowFile(
+    'mainRedNightlyWorkflow',
+    'MIVO_MAIN_RED_NIGHTLY_WORKFLOW',
+    requireTrimmedString('mainRedNightlyWorkflow', {
+      envVar: 'MIVO_MAIN_RED_NIGHTLY_WORKFLOW',
+      env,
+      hint: '填入 nightly 工作流文件名（例如 plugin-nightly.yml）。',
+    }),
+  );
+  const rawChecksWorkflow = optionalConfigStrict('mainRedChecksWorkflow', {
+    envVar: 'MIVO_MAIN_RED_CHECKS_WORKFLOW',
+    env,
+    fallback: 'checks.yml',
+  });
+  const checksWorkflow = validateWorkflowFile('mainRedChecksWorkflow', 'MIVO_MAIN_RED_CHECKS_WORKFLOW', rawChecksWorkflow);
+  const rawBranch = optionalConfigStrict('mainRedBranch', {
+    envVar: 'MIVO_MAIN_RED_BRANCH',
+    env,
+    fallback: 'main',
+  });
+  if (typeof rawBranch !== 'string' || !rawBranch.trim() || /\s/.test(rawBranch.trim())) {
+    throw new Error(`配置「mainRedBranch」（环境变量 MIVO_MAIN_RED_BRANCH）必须是非空分支名，实际是 ${JSON.stringify(rawBranch)}`);
+  }
+  return {
+    buildSession,
+    repo,
+    checksWorkflow,
+    nightlyWorkflow,
+    branch: rawBranch.trim(),
+  };
+}
