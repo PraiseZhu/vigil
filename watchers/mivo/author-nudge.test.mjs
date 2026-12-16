@@ -17,6 +17,7 @@ import {
   loadAuthorMap,
   loadState,
   normalizeAuthorMap,
+  nudgeIdempotencyKey,
   planNudges,
   runAuthorNudgeCheck,
   saveState,
@@ -333,6 +334,28 @@ test('SC2: first round sends once, nothing within 2h, one reminder at 2h, then n
   }).nudges;
   assert.equal(newHead.length, 1);
   assert.equal(newHead[0].attempt, 1);
+});
+
+test('SC5: group-message idempotency key is stable for the same message and changes when recipient or text changes', () => {
+  const plan = (map) => planNudges({ repo: REPO, blocked: [blockedItem()], authorMap: normalizeAuthorMap(map), state: emptyState(), now: T0 }).nudges[0];
+  const first = plan(MAP);
+  const again = plan(MAP);
+  assert.equal(first.idempotencyKey, again.idempotencyKey, 'a retry of the same message must reuse the key');
+  assert.match(first.idempotencyKey, /^mivo-format-nudge:264:a{12}:1:[0-9a-f]{12}$/);
+  assert.match(first.idempotencyKey, /^[a-zA-Z0-9_.:-]{8,160}$/, 'must satisfy send_group_message idempotency_key pattern');
+
+  // 对照表改了 @ 的人（例如先演练 @ 我方、再换成作者的伙伴）：同一 PR 同一 head 同一次数也要换键，
+  // 否则群聊服务按「同键不同内容」拒发（OPERATION_CONFLICT）。
+  const changed = plan({
+    ...MAP,
+    authors: { ...MAP.authors, 'Example-Author': { ...MAP.authors['Example-Author'], companionActorId: SOLO_MEMBER_ID, companionName: '另一个伙伴' } },
+  });
+  assert.notEqual(changed.idempotencyKey, first.idempotencyKey);
+  assert.equal(
+    nudgeIdempotencyKey({ pr: 1, head: HEAD_A, attempt: 1, groupId: GROUP_ID, mentionActorIds: [MEMBER_ID], text: 'a' }) ===
+      nudgeIdempotencyKey({ pr: 1, head: HEAD_A, attempt: 1, groupId: GROUP_ID, mentionActorIds: [MEMBER_ID], text: 'b' }),
+    false,
+  );
 });
 
 // ── SC3 提醒谁 ──────────────────────────────────────────────────────────────

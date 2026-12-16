@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { optionalConfigStrict, requireConfig, watcherHome } from './profile.mjs';
 import { REVIEWER_BOT_LOGIN, isOwnLogin } from './mivo-identity.mjs';
@@ -388,6 +389,19 @@ export function applyDelivered(state, delivered, nowIso = new Date().toISOString
   return next;
 }
 
+/**
+ * 群消息幂等键：同一条提醒重试时不重复发，但内容（群、@ 谁、正文）一变就换键。
+ * 群聊服务按幂等键认「同一次发送」，同一个键配不同内容会被拒（OPERATION_CONFLICT），
+ * 所以键里带上内容摘要：对照表改了 @ 的人或正文变了，换新键照常发。
+ */
+export function nudgeIdempotencyKey({ pr, head, attempt, groupId, mentionActorIds, text }) {
+  const digest = createHash('sha256')
+    .update(JSON.stringify([String(groupId), [...(mentionActorIds ?? [])], String(text)]))
+    .digest('hex')
+    .slice(0, 12);
+  return `mivo-format-nudge:${pr}:${String(head).slice(0, 12)}:${attempt}:${digest}`;
+}
+
 // ── 计划 ──────────────────────────────────────────────────────────────────
 
 /**
@@ -427,7 +441,6 @@ export function planNudges({ repo, blocked, authorMap, state, now = Date.now() }
       if (Number.isFinite(first) && now - first < REMIND_AFTER_MS) continue;
       attempt = entry.count + 1;
     }
-    const idempotencyKey = `mivo-format-nudge:${pr}:${head.slice(0, 12)}:${attempt}`;
     const text = formatGroupText({
       repo,
       pr,
@@ -436,6 +449,14 @@ export function planNudges({ repo, blocked, authorMap, state, now = Date.now() }
       reviewUrl: item.review?.html_url,
       recipient,
       attempt,
+    });
+    const idempotencyKey = nudgeIdempotencyKey({
+      pr,
+      head,
+      attempt,
+      groupId: authorMap.groupId,
+      mentionActorIds: recipient.mentionActorIds,
+      text,
     });
     nudges.push({
       kind: 'nudge',
