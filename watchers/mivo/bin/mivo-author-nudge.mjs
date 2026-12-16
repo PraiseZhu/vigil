@@ -4,14 +4,15 @@
 // - 当前 head 上审查机最新一条有效审查（不算 COMMENTED）是带
 //   `review-pr:gate-review kind=format head=<当前 head>` 标记的 CHANGES_REQUESTED 时判为「被格式门挡住」；
 // - 同一 PR 同一 head 首次发 1 条，满 2 小时仍被挡再发 1 条，之后不再发；
-// - 按本机对照表（GitHub 账号 → 群成员 / 伙伴）决定 @ 谁；对照表里没有的作者只给 BUILD 报一次缺项。
+// - 按本机对照表（GitHub 账号 → 群成员 / 伙伴）决定 @ 谁；对照表里没有的作者只给 BUILD 报一次缺项；
+// - 本仓维护者自己（及其机器人账号）开的 PR 不发群，由我方执行会话自己跟进。
 // 群号、成员 ID、同事名与账号对照只放本机对照表，不进仓库。
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { optionalConfigStrict, requireConfig, watcherHome } from './profile.mjs';
-import { REVIEWER_BOT_LOGIN } from './mivo-identity.mjs';
+import { REVIEWER_BOT_LOGIN, isOwnLogin } from './mivo-identity.mjs';
 import { createReadGh } from './mivo-main-red.mjs';
 
 export const REMIND_AFTER_MS = 2 * 60 * 60 * 1000;
@@ -80,7 +81,8 @@ export function defaultStatePath(env = process.env) {
 
 /**
  * 读本机对照表。格式：
- * { "groupId": "<群 group_id>", "authors": { "<GitHub 账号>": { "name", "memberActorId", "companionActorId"?, "companionName"? } } }
+ * { "groupId": "<群 group_id>", "authors": { "<GitHub 账号>": { "name", "memberActorId", "companionActorId"?, "companionName"?, "companionOwnerOnly"? } } }
+ * companionOwnerOnly=true 表示伙伴设成「仅所属成员可用」（别人 @ 它不会响应），提醒时同一条再 @ 作者本人。
  * 文件必须只有本人可读写（权限 600）；格式不对时报错，不发任何消息。
  */
 export function loadAuthorMap(mapFile, { platform = process.platform } = {}) {
@@ -124,23 +126,32 @@ export function normalizeAuthorMap(raw, label = '对照表') {
       throw new Error(`${label} 的 ${login}.companionActorId 必须是 actor_id（UUID）`);
     }
     if (companionActorId && !companionName) throw new Error(`${label} 的 ${login} 有 companionActorId 时必须写 companionName`);
+    const ownerOnly = entry.companionOwnerOnly;
+    if (ownerOnly !== undefined && typeof ownerOnly !== 'boolean') {
+      throw new Error(`${label} 的 ${login}.companionOwnerOnly 必须是 true 或 false`);
+    }
+    if (ownerOnly === true && !companionActorId) throw new Error(`${label} 的 ${login} 写了 companionOwnerOnly 但没有 companionActorId`);
     authors.set(key, {
       name,
       memberActorId,
-      ...(companionActorId ? { companionActorId, companionName } : {}),
+      ...(companionActorId ? { companionActorId, companionName, companionOwnerOnly: ownerOnly === true } : {}),
     });
   }
   return { groupId, authors };
 }
 
-/** 决定 @ 谁：有伙伴 @ 伙伴并写出作者名；只有本人 @ 本人；不在表里返回 null。 */
+/**
+ * 决定 @ 谁：有伙伴一律 @ 伙伴并写出作者名；伙伴只认主人（companionOwnerOnly）时同一条再 @ 作者本人；
+ * 只有本人 @ 本人；不在表里返回 null。
+ */
 export function resolveRecipient(authorMap, login) {
   const entry = authorMap?.authors?.get(String(login ?? '').trim().toLowerCase());
   if (!entry) return null;
   if (entry.companionActorId) {
+    const alsoOwner = entry.companionOwnerOnly === true;
     return {
-      mode: 'companion',
-      mentionActorIds: [entry.companionActorId],
+      mode: alsoOwner ? 'companion+member' : 'companion',
+      mentionActorIds: alsoOwner ? [entry.companionActorId, entry.memberActorId] : [entry.companionActorId],
       mentionName: entry.companionName,
       authorName: entry.name,
     };
@@ -190,11 +201,16 @@ export function latestEffectiveReview(reviews, head, reviewerLogin = REVIEWER_BO
   return latest;
 }
 
+/** 本仓维护者自己（及其机器人账号）或任何机器人开的 PR 不发群。 */
+export function isSkippedAuthor(user, env = process.env) {
+  return isBotAuthor(user) || isOwnLogin(String(user?.login ?? ''), env);
+}
+
 /** 当前 head 是否被格式门挡住；挡住时返回那条审查。 */
-export function blockingFormatReview(pr, reviews, reviewerLogin = REVIEWER_BOT_LOGIN) {
+export function blockingFormatReview(pr, reviews, reviewerLogin = REVIEWER_BOT_LOGIN, env = process.env) {
   if (!pr || String(pr.state ?? 'open').toLowerCase() !== 'open') return null;
   if (pr.draft === true) return null;
-  if (isBotAuthor(pr.user)) return null;
+  if (isSkippedAuthor(pr.user, env)) return null;
   const head = String(pr.head?.sha ?? '').toLowerCase();
   if (!SHA_RE.test(head)) return null;
   const latest = latestEffectiveReview(reviews, head, reviewerLogin);
@@ -240,7 +256,9 @@ export function extractReasons(body) {
 export function formatGroupText({ repo, pr, title, reasons, reviewUrl, recipient, attempt }) {
   const prUrl = `https://github.com/${repo}/pull/${pr}`;
   const lines = [];
-  const lead = recipient.mode === 'companion'
+  const lead = recipient.mode === 'companion+member'
+    ? `@${recipient.mentionName} @${recipient.authorName} 请提醒 ${recipient.authorName}：PR #${pr}「${sanitizeTitle(title)}」被审查机的格式检查要求更改，需要作者补一下 PR 描述。`
+    : recipient.mode === 'companion'
     ? `@${recipient.mentionName} 请提醒 ${recipient.authorName}：PR #${pr}「${sanitizeTitle(title)}」被审查机的格式检查要求更改，需要作者补一下 PR 描述。`
     : `@${recipient.mentionName} 你的 PR #${pr}「${sanitizeTitle(title)}」被审查机的格式检查要求更改，需要补一下 PR 描述。`;
   if (attempt > 1) lines.push('（再次提醒：2 小时前提醒过，这个版本仍被格式检查挡着）');
@@ -463,13 +481,13 @@ function readPaged(ghRead, endpoint, label) {
 }
 
 /** 只读扫描：返回被格式门挡住的 PR。单个 PR 读审查失败记入 errors，其余照常。 */
-export function scanBlockedPrs({ repo, ghRead, reviewerLogin = REVIEWER_BOT_LOGIN }) {
+export function scanBlockedPrs({ repo, ghRead, reviewerLogin = REVIEWER_BOT_LOGIN, env = process.env }) {
   const pulls = readPaged(ghRead, `repos/${repo}/pulls?state=open`, 'open pulls');
   const blocked = [];
   const errors = [];
   let scanned = 0;
   for (const pr of pulls) {
-    if (!pr || pr.draft === true || isBotAuthor(pr.user)) continue;
+    if (!pr || pr.draft === true || isSkippedAuthor(pr.user, env)) continue;
     scanned += 1;
     let reviews;
     try {
@@ -478,7 +496,7 @@ export function scanBlockedPrs({ repo, ghRead, reviewerLogin = REVIEWER_BOT_LOGI
       errors.push({ pr: pr.number, error: String(error?.message ?? error) });
       continue;
     }
-    const review = blockingFormatReview(pr, reviews, reviewerLogin);
+    const review = blockingFormatReview(pr, reviews, reviewerLogin, env);
     if (!review) continue;
     blocked.push({
       pr: pr.number,
@@ -503,7 +521,7 @@ export function runAuthorNudgeCheck({
   const authorMap = loadAuthorMap(config.mapFile);
   const state = loadState(statePath);
   const ghRead = createReadGh({ env, repo: config.repo, runner, timeoutMs, log });
-  const { blocked, errors, scanned } = scanBlockedPrs({ repo: config.repo, ghRead });
+  const { blocked, errors, scanned } = scanBlockedPrs({ repo: config.repo, ghRead, env });
   const { nudges, reports } = planNudges({ repo: config.repo, blocked, authorMap, state, now });
   return {
     repo: config.repo,

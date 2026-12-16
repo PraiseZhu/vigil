@@ -35,6 +35,8 @@ const GROUP_ID = '00000000-0000-4000-8000-0000000000aa';
 const MEMBER_ID = '00000000-0000-4000-8000-0000000000b1';
 const COMPANION_ID = '00000000-0000-4000-8000-0000000000c1';
 const SOLO_MEMBER_ID = '00000000-0000-4000-8000-0000000000b2';
+const PICKY_MEMBER_ID = '00000000-0000-4000-8000-0000000000b3';
+const PICKY_COMPANION_ID = '00000000-0000-4000-8000-0000000000c3';
 const T0 = Date.parse('2026-12-16T08:00:00Z');
 
 const MAP = {
@@ -49,6 +51,13 @@ const MAP = {
     'solo-author': {
       name: '单人作者',
       memberActorId: SOLO_MEMBER_ID,
+    },
+    'picky-author': {
+      name: '挑剔作者',
+      memberActorId: PICKY_MEMBER_ID,
+      companionActorId: PICKY_COMPANION_ID,
+      companionName: '只认主人的伙伴',
+      companionOwnerOnly: true,
     },
   },
 };
@@ -242,6 +251,11 @@ test('SC1: format-gate CHANGES_REQUESTED on current head is blocking; other case
   assert.equal(blockingFormatReview(pr({ draft: true }), [review()]), null);
   assert.equal(blockingFormatReview(pr({ login: 'praise-qa[bot]', type: 'Bot' }), [review()]), null);
   assert.equal(blockingFormatReview(pr({ login: 'renovate', type: 'Bot' }), [review()]), null);
+  // 本仓维护者自己开的 PR 不发群：配置的账号（测试环境 VIGIL_GH_LOGIN=owner）、默认账号与它的机器人
+  assert.equal(blockingFormatReview(pr({ login: 'owner' }), [review()], REVIEWER, { VIGIL_GH_LOGIN: 'owner' }), null);
+  assert.equal(blockingFormatReview(pr({ login: 'PraiseZhu' }), [review()], REVIEWER, {}), null);
+  assert.equal(blockingFormatReview(pr({ login: 'praise-qa[bot]', type: 'Bot' }), [review()], REVIEWER, {}), null);
+  assert.ok(blockingFormatReview(pr({ login: 'example-author' }), [review()], REVIEWER, {}));
   // 别人贴的同样标记不算
   assert.equal(blockingFormatReview(pr(), [review({ login: 'someone' })]), null);
   // 其他门（安全门）不算
@@ -261,6 +275,7 @@ test('SC1: scan lists only blocked open, non-draft, human PRs from GitHub', (t) 
       pr({ number: 266, draft: true }),
       pr({ number: 267, login: 'praise-qa[bot]', type: 'Bot' }),
       pr({ number: 268 }),
+      pr({ number: 269, login: 'owner' }),
     ],
     reviewsByPr: {
       264: [review()],
@@ -274,8 +289,8 @@ test('SC1: scan lists only blocked open, non-draft, human PRs from GitHub', (t) 
   assert.equal(plan.nudges.length, 1);
   assert.equal(plan.nudges[0].pr, 264);
   assert.equal(plan.errors.length, 0);
-  // 草稿与机器人 PR 不读审查
-  assert.ok(!calls.some((call) => call.args.some((arg) => /pulls\/26[67]\/reviews/.test(arg))));
+  // 草稿、机器人与维护者自己的 PR 不读审查
+  assert.ok(!calls.some((call) => call.args.some((arg) => /pulls\/26[679]\/reviews/.test(arg))));
 });
 
 // ── SC2 去重与再提醒 ────────────────────────────────────────────────────────
@@ -317,7 +332,7 @@ test('SC2: first round sends once, nothing within 2h, one reminder at 2h, then n
 
 // ── SC3 提醒谁 ──────────────────────────────────────────────────────────────
 
-test('SC3: companion is mentioned with author name; solo member is mentioned; unknown author only reported to BUILD once', () => {
+test('SC3: companion is mentioned with author name (plus the author when the companion only answers its owner); solo member is mentioned; unknown author only reported to BUILD once', () => {
   const map = authorMap();
   const { nudges, reports } = planNudges({
     repo: REPO,
@@ -326,12 +341,19 @@ test('SC3: companion is mentioned with author name; solo member is mentioned; un
       blockedItem({ pr: 265, login: 'solo-author' }),
       blockedItem({ pr: 266, login: 'stranger' }),
       blockedItem({ pr: 267, login: 'stranger' }),
+      blockedItem({ pr: 268, login: 'picky-author' }),
     ],
     authorMap: map,
     state: emptyState(),
     now: T0,
   });
-  assert.equal(nudges.length, 2);
+  assert.equal(nudges.length, 3);
+
+  // 伙伴只认主人：同一条再 @ 作者本人
+  const picky = nudges.find((item) => item.pr === 268);
+  assert.equal(picky.recipientMode, 'companion+member');
+  assert.match(picky.text, /^@只认主人的伙伴 @挑剔作者 请提醒 挑剔作者：/);
+  assert.deepEqual(JSON.parse(picky.message.match(/````json\n([\s\S]+?)\n````/)[1]).mention_actor_ids, [PICKY_COMPANION_ID, PICKY_MEMBER_ID]);
 
   const companion = nudges.find((item) => item.pr === 264);
   assert.equal(companion.recipientMode, 'companion');
@@ -371,6 +393,14 @@ test('SC3: author map is local-only, must be 600 and well-formed; missing map fa
   assert.throws(
     () => normalizeAuthorMap({ groupId: GROUP_ID, authors: { a: { name: 'x', memberActorId: MEMBER_ID, companionActorId: COMPANION_ID } } }),
     /companionName/,
+  );
+  assert.throws(
+    () => normalizeAuthorMap({ groupId: GROUP_ID, authors: { a: { name: 'x', memberActorId: MEMBER_ID, companionOwnerOnly: true } } }),
+    /companionOwnerOnly/,
+  );
+  assert.throws(
+    () => normalizeAuthorMap({ groupId: GROUP_ID, authors: { a: { name: 'x', memberActorId: MEMBER_ID, companionActorId: COMPANION_ID, companionName: 'y', companionOwnerOnly: 'yes' } } }),
+    /companionOwnerOnly/,
   );
 });
 

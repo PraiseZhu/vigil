@@ -383,7 +383,7 @@ PR 被审查机的格式门要求更改（例如改了界面却没附界面证�
 
 ### 判定与去重
 
-- **触发**：目标仓开着的、非草稿、非机器人作者的 PR，当前 head 上审查机（`praisebuild[bot]`）最新一条有效审查是
+- **触发**：目标仓开着的、非草稿的 PR，作者不是机器人、也不是本仓维护者自己（`VIGIL_GH_LOGIN` / profile `ghLogin`，默认 `PraiseZhu`，及其 `praise-qa[bot]`；这些 PR 由我方执行会话自己跟进），当前 head 上审查机（`praisebuild[bot]`）最新一条有效审查是
   `CHANGES_REQUESTED`，且正文带 `<!-- review-pr:gate-review kind=format head=<当前 head> -->`。只留言（`COMMENTED`）的审查
   不改变 GitHub 上的审查结论，判定时跳过；审查机在同一 head 上后来放行、内容审查打回或撤回（`DISMISSED`）都算格式门已过。
 - **去重与再提醒**：同一 PR 同一 head 只发 1 条；2 小时后仍是这个 head 且仍被挡，再发 1 条（带「再次提醒」）；之后不再发。
@@ -406,7 +406,8 @@ PR 被审查机的格式门要求更改（例如改了界面却没附界面证�
       "name": "<成员在群里的名字>",
       "memberActorId": "<成员的 actor_id>",
       "companionActorId": "<他的伙伴的 actor_id，没有伙伴就不写>",
-      "companionName": "<伙伴在群里的名字，有 companionActorId 时必填>"
+      "companionName": "<伙伴在群里的名字，有 companionActorId 时必填>",
+      "companionOwnerOnly": false
     }
   }
 }
@@ -414,7 +415,8 @@ PR 被审查机的格式门要求更改（例如改了界面却没附界面证�
 
 `group_id` 用 cindy_helper 的 `list_groups` 查，`actor_id` 用 `get_group` 查。GitHub 账号不区分大小写。
 
-- 有伙伴：@ 伙伴，正文写「请提醒 <作者名>」。
+- 有伙伴：一律 @ 伙伴，正文写「请提醒 <作者名>」。
+- 伙伴设成「仅所属成员可用」（别人 @ 它不会响应）：把 `companionOwnerOnly` 写成 `true`，同一条消息再 @ 作者本人。
 - 只有本人：@ 本人。
 - 表里没有这个作者：不在群里发，改给 BUILD 主会话报一句「对照表缺 <账号>」，每个账号只报一次；补进表后下一轮自动发提醒。
 
