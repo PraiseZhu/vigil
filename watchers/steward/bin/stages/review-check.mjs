@@ -3,6 +3,7 @@ import { classifyReviewTier, REVIEW_TIER_RANK } from '../review-tiers.mjs';
 
 const SHA = /^[a-f0-9]{40}$/i;
 const TITLES = { single: '等待本地审查：单审', full: '等待本地审查：单审 + e2e' };
+const QUEUED_NOTE = '由开 PR 的会话在自测完成、head 定下后补单审（以及 e2e）并写回结论；批准执行 direct 模式由执行会话补；会话还在改代码时会一直排队，不代表卡住。';
 const INVALIDATED = '本地审查档位已提高，等待重新发布';
 
 function snapshot(pull, number) {
@@ -28,14 +29,15 @@ function filePaths(files, count) {
   return files.flatMap((file) => file.previous_filename ? [file.filename, file.previous_filename] : [file.filename]);
 }
 
-function checkBody(head, { tier, reason, entries }) {
+function checkBody(repo, head, { number, tier, reason, entries }) {
   const detail = entries.map(({ file, rule }) => `    ${JSON.stringify(file)}: ${JSON.stringify(rule)}`).join('\n');
+  const baseSummary = detail ? `${reason}\n\n${detail}` : reason;
   return {
-    name: 'local-review', head_sha: head, external_id: `tier=${tier}`,
+    name: 'local-review', head_sha: head, details_url: `https://github.com/${repo}/pull/${number}`, external_id: `tier=${tier}`,
     ...(tier === 'none' ? { status: 'completed', conclusion: 'success' } : { status: 'queued' }),
     output: {
       title: tier === 'none' ? `免审：${reason}` : TITLES[tier],
-      summary: detail ? `${reason}\n\n${detail}` : reason,
+      summary: tier === 'none' ? baseSummary : `${QUEUED_NOTE}\n\n${baseSummary}`,
     },
   };
 }
@@ -56,7 +58,7 @@ async function publish(client, repo, head, pulls, app, policy) {
   decisions.sort((left, right) => REVIEW_TIER_RANK[right.tier] - REVIEW_TIER_RANK[left.tier]);
   const decision = decisions[0];
   if (pulls.length > 1) decision.reason = `同一 head 的开放 PR 取最高档（由 #${decision.number} 决定：${decision.reason}）`;
-  const body = checkBody(head, decision);
+  const body = checkBody(repo, head, decision);
   const checks = await client.listLocalReviewChecks(repo, head);
   const latest = checks.filter((check) => check.name === body.name && check.head_sha === head
     && String(check.app?.id) === String(app.appId)).sort((left, right) => right.id - left.id)[0];
@@ -72,6 +74,7 @@ async function publish(client, repo, head, pulls, app, policy) {
     if (latest?.conclusion === 'success' && REVIEW_TIER_RANK[oldTier] < REVIEW_TIER_RANK[decision.tier]) {
       try {
         const updated = await client.updateLocalReviewCheck(repo, latest.id, {
+          details_url: body.details_url,
           status: 'completed', conclusion: 'action_required', external_id: body.external_id,
           output: { title: INVALIDATED, summary: body.output.summary },
         });
