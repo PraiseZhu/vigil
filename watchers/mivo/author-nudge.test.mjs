@@ -174,7 +174,12 @@ const args = process.argv.slice(2);
 if (args[0] !== 'api') { process.stderr.write('unexpected gh command\\n'); process.exit(3); }
 const routes = JSON.parse(fs.readFileSync(${JSON.stringify(fixtureFile)}, 'utf8'));
 if (!Object.hasOwn(routes, args[1])) { process.stderr.write('no route for ' + args[1] + '\\n'); process.exit(4); }
-process.stdout.write(JSON.stringify(routes[args[1]]));
+const response = routes[args[1]];
+if (response && typeof response === 'object' && !Array.isArray(response) && response.__fail) {
+  process.stderr.write(String(response.__fail) + '\\n');
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify(response));
 `, { mode: 0o755 });
 }
 
@@ -204,7 +209,7 @@ for line in proc.stdout:
             send({"type": "call_result", "id": frame["id"], "ok": True, "result": {"granted": granted}})
         elif method == "sessions.dispatch":
             dispatches.append(params)
-            if mode == "fail":
+            if mode == "fail" or (mode == "fail_second" and len(dispatches) == 2):
                 send({"type": "call_result", "id": frame["id"], "ok": False, "error": {"code": "UNAVAILABLE", "message": "host busy"}})
             elif mode == "wrong_target":
                 send({"type": "call_result", "id": frame["id"], "ok": True, "result": {"target_session_id": "someone-else", "ok": True}})
@@ -496,29 +501,44 @@ test('SC5: dispatch failure writes no dedupe record and the next round retries',
   assert.equal(deduped.dispatches.length, 0);
 });
 
-test('SC5: partial failure records only the delivered item', (t) => {
-  const { env, statePath, root } = setupPythonHome(t, {
+test('SC5: partial failure in one round records only the delivered item and retries the other', (t) => {
+  const { env, statePath } = setupPythonHome(t, {
     pulls: [pr({ number: 264 }), pr({ number: 265, login: 'solo-author' })],
     reviewsByPr: { 264: [review()], 265: [review()] },
   });
-  // 先让 #264 发成功：只保留 #264 的被挡状态
-  const routesFile = path.join(root, 'routes.json');
-  const routes = JSON.parse(fs.readFileSync(routesFile, 'utf8'));
-  routes[`repos/${REPO}/pulls/265/reviews?per_page=100&page=1`] = [];
-  fs.writeFileSync(routesFile, JSON.stringify(routes));
-  assert.equal(runPythonWithHost({ env, mode: 'ok' }).dispatches.length, 1);
-  // 再让 #265 被挡但发送失败：#264 已去重，#265 不落盘
-  routes[`repos/${REPO}/pulls/265/reviews?per_page=100&page=1`] = [review()];
-  fs.writeFileSync(routesFile, JSON.stringify(routes));
-  const failed = runPythonWithHost({ env, mode: 'fail' });
+  // 同一轮里排了两条：第 1 条送达，第 2 条失败
+  const failed = runPythonWithHost({ env, mode: 'fail_second' });
   assert.notEqual(failed.returncode, 0);
-  assert.equal(failed.dispatches.length, 1);
+  assert.equal(failed.dispatches.length, 2);
+  assert.match(failed.dispatches[0].idempotency_key, /^mivo-format-nudge:264:/);
+  assert.match(failed.dispatches[1].idempotency_key, /^mivo-format-nudge:265:/);
   const saved = loadState(statePath);
-  assert.ok(saved.nudges['264']);
-  assert.equal(saved.nudges['265'], undefined);
+  assert.equal(saved.nudges['264'].count, 1, 'delivered item must be recorded even though the round failed');
+  assert.equal(saved.nudges['265'], undefined, 'failed item must not be recorded');
+
+  // 下一轮只重试失败的那条
+  const retry = runPythonWithHost({ env, mode: 'ok' });
+  assert.equal(retry.returncode, 0, retry.stderr);
+  assert.equal(retry.dispatches.length, 1);
+  assert.match(retry.dispatches[0].idempotency_key, /^mivo-format-nudge:265:/);
+  assert.equal(loadState(statePath).nudges['265'].count, 1);
 });
 
-test('script entry: GitHub read errors fail the run; missing config or map dispatches nothing', (t) => {
+test('script entry: a PR whose reviews cannot be read fails the round after the others are sent and recorded', (t) => {
+  const { env, statePath } = setupPythonHome(t, {
+    pulls: [pr({ number: 264 }), pr({ number: 265 })],
+    reviewsByPr: { 264: [review()], 265: { __fail: 'simulated GitHub read failure' } },
+  });
+  const res = runPythonWithHost({ env, mode: 'ok' });
+  assert.notEqual(res.returncode, 0);
+  assert.match(res.stderr, /GitHub read failed/);
+  assert.equal(res.dispatches.length, 1);
+  assert.match(res.dispatches[0].idempotency_key, /^mivo-format-nudge:264:/);
+  assert.equal(loadState(statePath).nudges['264'].count, 1);
+  assert.equal(res.complete, null, 'a failed round must not report completion');
+});
+
+test('script entry: missing config or map dispatches nothing; plan keeps per-PR read errors', (t) => {
   // 必填配置缺失
   for (const missing of ['authorNudgeRepo', 'authorNudgeSenderSession', 'authorNudgeBuildSession']) {
     _resetProfileCacheForTests();
