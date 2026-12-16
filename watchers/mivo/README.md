@@ -426,15 +426,22 @@ PR 被审查机的格式门要求更改（例如改了界面却没附界面证�
 静默交给「Mivo 审查机值守」伙伴的**伙伴主对话**，由它调用 `send_group_message`（`as_teammate=true`、`mention_actor_ids`）发出。
 
 选伙伴主对话的依据（Cindy 源码）：`as_teammate=true` 只认绑定了伙伴的会话（`botSessionLinks`）；伙伴工作区里由定时任务开出的
-会话和 `sessions.dispatch` 新建的会话都没有这条绑定，发不出伙伴身份。部署时用一次真实发送核对这一点（见下）。
+会话和 `sessions.dispatch` 新建的会话都没有这条绑定，发不出伙伴身份。2026-12-16 部署实测：交给伙伴主对话后，消息以伙伴身份发出，
+回读群消息的 `mentions` 里是被 @ 的 actor_id。
+
+- **会话地址填不带设备前缀的 `session_id`**：脚本只能叫醒本机会话，实测带 `<device_id>::` 前缀时 `sessions.dispatch` 报 `NOT_FOUND`。
+- **群消息幂等键带内容摘要**：键由 PR、head、第几次和「群 + @ 谁 + 正文」的摘要组成。群聊服务对同一个键配不同内容会拒发
+  （`OPERATION_CONFLICT`，伙伴那边看到的是 `SERVICE_ERROR`），所以对照表改了 @ 的人之后会换新键照常发。
+- **已知缺口**：脚本只能确认请求送到了伙伴会话，看不到群消息是否真的发出。伙伴发失败时会在它的主对话里回一行错误码；
+  去重状态已经记了这一次，要重发就删掉状态文件里该 PR 的条目。
 
 ### 配置项（fail-closed）
 
 | profile 字段 | 环境变量 | 必填 | 说明 |
 |---|---|---|---|
 | `authorNudgeRepo` | `MIVO_AUTHOR_NUDGE_REPO` | 是 | 巡检的仓库（`owner/repo`） |
-| `authorNudgeSenderSession` | `MIVO_AUTHOR_NUDGE_SENDER_SESSION` | 是 | 发群消息的伙伴主对话地址（`<device_id>::<session_id>` 或 `<session_id>`） |
-| `authorNudgeBuildSession` | `MIVO_AUTHOR_NUDGE_BUILD_SESSION` | 是 | BUILD 主会话地址，接收「对照表缺 <账号>」 |
+| `authorNudgeSenderSession` | `MIVO_AUTHOR_NUDGE_SENDER_SESSION` | 是 | 发群消息的伙伴主对话的 `session_id`（本机会话，不带设备前缀） |
+| `authorNudgeBuildSession` | `MIVO_AUTHOR_NUDGE_BUILD_SESSION` | 是 | BUILD 主会话的 `session_id`（本机会话，不带设备前缀），接收「对照表缺 <账号>」 |
 | `authorNudgeMapFile` | `MIVO_AUTHOR_NUDGE_MAP_FILE` | 否 | 对照表路径，默认 `<watcher home>/config/author-nudge-map.json` |
 
 ### 部署与回退
