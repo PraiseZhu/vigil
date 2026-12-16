@@ -374,3 +374,85 @@ node --env-file=watchers/mivo/test.env --test watchers/mivo/*.test.mjs
 ```sh
 node --env-file=watchers/mivo/test.env --test watchers/mivo/main-red.test.mjs
 ```
+
+## 格式门提醒（在 Cindy 群里 @ 作者的伙伴）
+
+`bin/mivo-author-nudge.mjs` 与 `bin/mivo-author-nudge-script.py` 提供一条独立、只读 GitHub 的巡检：
+PR 被审查机的格式门要求更改（例如改了界面却没附界面证据）时，以我方伙伴的身份在 Cindy 协作群里发一条消息，
+真 @ 到作者的伙伴（没有伙伴就 @ 作者本人），写清 PR、缺什么、怎么补。不改审查机，不对 GitHub 做任何写操作。
+
+### 判定与去重
+
+- **触发**：目标仓开着的、非草稿的 PR，作者不是机器人、也不是本仓维护者自己（`VIGIL_GH_LOGIN` / profile `ghLogin`，默认 `PraiseZhu`，及其 `praise-qa[bot]`；这些 PR 由我方执行会话自己跟进），当前 head 上审查机（`praisebuild[bot]`）最新一条有效审查是
+  `CHANGES_REQUESTED`，且正文带 `<!-- review-pr:gate-review kind=format head=<当前 head> -->`。只留言（`COMMENTED`）的审查
+  不改变 GitHub 上的审查结论，判定时跳过；审查机在同一 head 上后来放行、内容审查打回或撤回（`DISMISSED`）都算格式门已过。
+- **去重与再提醒**：同一 PR 同一 head 只发 1 条；2 小时后仍是这个 head 且仍被挡，再发 1 条（带「再次提醒」）；之后不再发。
+  PR 关闭、换了 head、格式门通过就不再列入。
+- **只在送达后记账**：去重状态写在 `<watcher home>/state/author-nudge.json`（可用 `MIVO_AUTHOR_NUDGE_STATE_FILE` 覆盖），
+  只在 `sessions.dispatch` 回执确认送到目标会话后才写入；投递失败的条目下一轮自动重试。
+- **只读身份**：与兜底巡检相同，优先 `gh-app --app PraiseWatch` 读 GitHub，不可用时退回个人 `gh`。
+
+### 提醒谁：本机对照表
+
+对照表只放在部署机上，**不进仓库**（群号、成员 ID、同事名和账号对照都是同事信息）。默认路径
+`<watcher home>/config/author-nudge-map.json`（可用 profile 字段 `authorNudgeMapFile` 或 `MIVO_AUTHOR_NUDGE_MAP_FILE` 改），
+权限必须是 600，否则脚本报错退出、不发任何消息：
+
+```json
+{
+  "groupId": "<群的 group_id>",
+  "authors": {
+    "<GitHub 账号>": {
+      "name": "<成员在群里的名字>",
+      "memberActorId": "<成员的 actor_id>",
+      "companionActorId": "<他的伙伴的 actor_id，没有伙伴就不写>",
+      "companionName": "<伙伴在群里的名字，有 companionActorId 时必填>",
+      "companionOwnerOnly": false
+    }
+  }
+}
+```
+
+`group_id` 用 cindy_helper 的 `list_groups` 查，`actor_id` 用 `get_group` 查。GitHub 账号不区分大小写。
+
+- 有伙伴：一律 @ 伙伴，正文写「请提醒 <作者名>」。
+- 伙伴设成「仅所属成员可用」（别人 @ 它不会响应）：把 `companionOwnerOnly` 写成 `true`，同一条消息再 @ 作者本人。
+- 只有本人：@ 本人。
+- 表里没有这个作者：不在群里发，改给 BUILD 主会话报一句「对照表缺 <账号>」，每个账号只报一次；补进表后下一轮自动发提醒。
+
+### 谁来发、怎么发
+
+脚本模式不能直接发群消息。脚本把发消息的请求（群号、要 @ 的 actor_id、幂等键和整段正文）用 `sessions.dispatch`
+静默交给「Mivo 审查机值守」伙伴的**伙伴主对话**，由它调用 `send_group_message`（`as_teammate=true`、`mention_actor_ids`）发出。
+
+选伙伴主对话的依据（Cindy 源码）：`as_teammate=true` 只认绑定了伙伴的会话（`botSessionLinks`）；伙伴工作区里由定时任务开出的
+会话和 `sessions.dispatch` 新建的会话都没有这条绑定，发不出伙伴身份。部署时用一次真实发送核对这一点（见下）。
+
+### 配置项（fail-closed）
+
+| profile 字段 | 环境变量 | 必填 | 说明 |
+|---|---|---|---|
+| `authorNudgeRepo` | `MIVO_AUTHOR_NUDGE_REPO` | 是 | 巡检的仓库（`owner/repo`） |
+| `authorNudgeSenderSession` | `MIVO_AUTHOR_NUDGE_SENDER_SESSION` | 是 | 发群消息的伙伴主对话地址（`<device_id>::<session_id>` 或 `<session_id>`） |
+| `authorNudgeBuildSession` | `MIVO_AUTHOR_NUDGE_BUILD_SESSION` | 是 | BUILD 主会话地址，接收「对照表缺 <账号>」 |
+| `authorNudgeMapFile` | `MIVO_AUTHOR_NUDGE_MAP_FILE` | 否 | 对照表路径，默认 `<watcher home>/config/author-nudge-map.json` |
+
+### 部署与回退
+
+1. 在伙伴所在的电脑上拉取本仓最新 `main`。新建一个 watcher home（例如 `$HOME/.config/vigil-author-nudge`），写好
+   `config/profile.json` 和 `config/author-nudge-map.json`，对照表 `chmod 600`。
+2. 在**同一台电脑**新建一条 script 模式定时任务（`sessions.dispatch` 只能叫醒本机会话）：
+   - 频率：每 10 分钟（cron `*/10 * * * *`）。
+   - 命令：`MIVO_WATCHER_HOME="$HOME/.config/vigil-author-nudge" python3 -B watchers/mivo/bin/mivo-author-nudge-script.py`，
+     工作目录为本仓目录。
+   - 能力：只授予 `sessions.dispatch`。
+   - **不绑定目标会话**：脚本要发给伙伴主对话和 BUILD 两个会话，绑定后宿主只允许发给绑定的那一个。
+3. 首轮核对：任务 `success`；有被挡的 PR 时，用 `read_group_messages` 回读群消息，确认消息作者是伙伴、提及字段里有目标成员，
+   被 @ 的伙伴收到了这条消息。
+4. 回退：暂停或删除这条定时任务即可，不影响其他巡检；状态文件和对照表可留着，下次恢复时去重记录仍有效。
+
+单独跑这组测试：
+
+```sh
+node --env-file=watchers/mivo/test.env --test watchers/mivo/author-nudge.test.mjs
+```
