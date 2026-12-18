@@ -4,6 +4,14 @@
 Checks main push checks and nightly via mivo-main-red.mjs (read-only),
 dispatches alerts to the configured BUILD session via sessions.dispatch,
 and writes dedupe state only after dispatch succeeds.
+
+Night quiet window: MIVO_MAIN_RED_QUIET_HOURS (e.g. 00:00-08:30) and
+MIVO_MAIN_RED_TZ (default Asia/Shanghai) are passed through unchanged to
+mivo-main-red.mjs via the child environment. Inside the window the checker
+returns no dispatchable alerts; this script records them as pending via
+`record-quiet`, never calls sessions.dispatch, and marks the completion
+receipt with quiet_window_suppressed=true. Without the variables the
+receipt and behaviour stay exactly as before.
 """
 from __future__ import annotations
 
@@ -112,7 +120,7 @@ def _run_node_json(
 def _summary(plan: dict[str, Any], delivered: list[dict[str, Any]], dispatch_errors: list[dict[str, Any]]) -> dict[str, Any]:
     checks = plan.get("checks") if isinstance(plan.get("checks"), dict) else {}
     nightly = plan.get("nightly") if isinstance(plan.get("nightly"), dict) else {}
-    return {
+    summary = {
         "repo": plan.get("repo"),
         "branch": plan.get("branch"),
         "checks": {
@@ -132,6 +140,36 @@ def _summary(plan: dict[str, Any], delivered: list[dict[str, Any]], dispatch_err
         "dispatchErrors": dispatch_errors,
         "errors": plan.get("errors") or [],
     }
+    # 未配置静默窗且没有待派发记录时，plan 不带 quietWindow，回执保持原样。
+    quiet = plan.get("quietWindow")
+    if isinstance(quiet, dict):
+        suppressed = [alert.get("key") for alert in _alert_list(plan.get("suppressedAlerts"))]
+        summary["quiet_window_suppressed"] = bool(suppressed)
+        summary["quietWindow"] = {
+            "configured": quiet.get("configured"),
+            "active": quiet.get("active"),
+            "window": quiet.get("window"),
+            "timeZone": quiet.get("timeZone"),
+            "localTime": quiet.get("localTime"),
+        }
+        summary["suppressed"] = suppressed
+        summary["quietPendingCleared"] = list(plan.get("quietPendingClear") or [])
+        summary["deferredDelivered"] = [alert.get("key") for alert in delivered if alert.get("deferredFromQuiet")]
+        summary["warnings"] = list(plan.get("warnings") or [])
+    return summary
+
+
+def _record_args(command: str, state_path: str) -> list[str]:
+    args = [command]
+    if state_path:
+        args.extend(["--state", state_path])
+    return args
+
+
+def _alert_list(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
 
 
 def run_patrol(client: Any, *, env: dict[str, str] | None = None, checker: Path | None = None, node: str | None = None) -> dict[str, Any]:
@@ -162,6 +200,20 @@ def run_patrol(client: Any, *, env: dict[str, str] | None = None, checker: Path 
     delivered: list[dict[str, Any]] = []
     dispatch_errors: list[dict[str, Any]] = []
 
+    for warning in plan.get("warnings") or []:
+        sys.stderr.write(f"mivo-main-red-script: {warning}\n")
+        sys.stderr.flush()
+
+    # 夜间静默窗内：check 已把告警全部挪进 suppressedAlerts、alerts 为空，这里只写待派发记录与告警摘要，
+    # 不调用 sessions.dispatch，也不写 sentRedKeys / activeRed（不算已派发）。
+    suppressed_alerts = _alert_list(plan.get("suppressedAlerts"))
+    if suppressed_alerts:
+        _run_node_json(node_bin, script, _record_args("record-quiet", state_path), run_env, {"suppressed": suppressed_alerts})
+        quiet_summary = str(plan.get("quietSummary") or "")
+        if quiet_summary:
+            sys.stderr.write(f"mivo-main-red-script: {quiet_summary}\n")
+            sys.stderr.flush()
+
     for alert in alerts:
         if not isinstance(alert, dict):
             continue
@@ -180,14 +232,15 @@ def run_patrol(client: Any, *, env: dict[str, str] | None = None, checker: Path 
             dispatch_errors.append({"key": alert.get("key"), "error": str(error)})
             continue
 
-        record_args = ["record"]
-        if state_path:
-            record_args.extend(["--state", state_path])
-        _run_node_json(node_bin, script, record_args, run_env, {"alerts": [alert]})
+        _run_node_json(node_bin, script, _record_args("record", state_path), run_env, {"alerts": [alert]})
         delivered.append(alert)
 
     if dispatch_errors:
         raise RuntimeError(f"sessions.dispatch failed for {len(dispatch_errors)} alert(s): {dispatch_errors[0]['error']}")
+    # 窗外：之前被静默抑制、本轮已不需要派发（已转绿或已被新运行取代）的待派发记录清掉。
+    quiet_clear = [str(key) for key in (plan.get("quietPendingClear") or []) if key]
+    if quiet_clear:
+        _run_node_json(node_bin, script, _record_args("record-quiet", state_path), run_env, {"clear": quiet_clear})
     errors = plan.get("errors") or []
     if errors:
         first = errors[0]

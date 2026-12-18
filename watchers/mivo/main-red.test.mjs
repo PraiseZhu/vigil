@@ -11,6 +11,9 @@ import {
   applyDeliveredAlerts,
   createReadGh,
   loadState,
+  applyQuietSuppressed,
+  evaluateQuietWindow,
+  parseQuietHours,
   runMainRedCheck,
   saveState,
 } from './bin/mivo-main-red.mjs';
@@ -50,6 +53,8 @@ function cleanEnv(home, extra = {}) {
     'MIVO_MAIN_RED_NIGHTLY_WORKFLOW',
     'MIVO_MAIN_RED_BRANCH',
     'MIVO_MAIN_RED_STATE_FILE',
+    'MIVO_MAIN_RED_QUIET_HOURS',
+    'MIVO_MAIN_RED_TZ',
     'GH_BIN',
     'GH_APP_BIN',
     'GH_PERSONAL_BIN',
@@ -797,4 +802,346 @@ test('mivo-main-red-script.py refuses dry execution outside Cindy script protoco
   assert.notEqual(noCap.returncode, 0);
   assert.match(noCap.stderr, /sessions\.dispatch not granted/);
   assert.equal(noCap.dispatches.length, 0);
+});
+
+// ---- 夜间静默窗（MIVO_MAIN_RED_QUIET_HOURS / MIVO_MAIN_RED_TZ） ----
+
+const QUIET_CHECKS_RUNS = `repos/${REPO}/actions/workflows/checks.yml/runs?branch=main&event=push&per_page=10`;
+const QUIET_NIGHTLY_RUNS = `repos/${REPO}/actions/workflows/plugin-nightly.yml/runs?branch=main&per_page=10`;
+
+function quietRoutes({ runId = 900, attempt = 1, conclusion = 'failure', headSha = SHA_RED, checksError = null } = {}) {
+  return {
+    [QUIET_CHECKS_RUNS]: checksError || {
+      workflow_runs: [
+        {
+          id: runId,
+          run_attempt: attempt,
+          name: 'Mivo checks',
+          path: '.github/workflows/checks.yml',
+          event: 'push',
+          head_branch: 'main',
+          head_sha: headSha,
+          status: 'completed',
+          conclusion,
+          html_url: `https://github.com/${REPO}/actions/runs/${runId}`,
+          created_at: '2026-12-17T16:30:00Z',
+        },
+      ],
+    },
+    [`repos/${REPO}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`]: {
+      jobs: [{ name: 'verify', status: 'completed', conclusion: conclusion === 'failure' ? 'failure' : 'success' }],
+    },
+    [QUIET_NIGHTLY_RUNS]: { workflow_runs: [] },
+  };
+}
+
+// 上海时间 01:00（窗内）、08:29（窗内最后一分钟）、08:30（窗外首轮）。
+const SH_0100 = new Date('2026-12-18T01:00:00+08:00');
+const SH_0829 = new Date('2026-12-18T08:29:00+08:00');
+const SH_0830 = new Date('2026-12-18T08:30:00+08:00');
+
+test('quiet SC1: inside 00:00-08:30 the red alert is only summarized, never planned for dispatch nor marked delivered', (t) => {
+  _resetProfileCacheForTests();
+  _resetGhFallbackLogForTests();
+  const { home, statePath } = makeHome(t);
+  const env = cleanEnv(home, { GH_BIN: 'gh', MIVO_MAIN_RED_QUIET_HOURS: '00:00-08:30' });
+
+  const plan = runMainRedCheck({ env, statePath, runner: makeRunner(quietRoutes()).runner, now: SH_0100 });
+  assert.equal(plan.checks.status, 'red');
+  assert.deepEqual(plan.alerts, [], 'no dispatchable alert inside quiet window');
+  assert.equal(plan.suppressedAlerts.length, 1);
+  assert.equal(plan.suppressedAlerts[0].kind, 'main_red');
+  assert.equal(plan.quietWindow.active, true);
+  assert.equal(plan.quietWindow.window, '00:00-08:30');
+  assert.equal(plan.quietWindow.timeZone, 'Asia/Shanghai');
+  assert.equal(plan.quietWindow.localTime, '01:00');
+  assert.match(plan.quietSummary, /夜间静默窗 00:00-08:30（Asia\/Shanghai，当前 01:00）内命中 1 条告警，只告警不派发/);
+  assert.deepEqual(plan.warnings, []);
+
+  // 记为待派发：不进 sentRedKeys、不设 activeRed。
+  saveState(statePath, applyQuietSuppressed(loadState(statePath), plan.suppressedAlerts, '2026-12-17T17:00:00Z'));
+  const state = loadState(statePath);
+  assert.deepEqual(state.checks.sentRedKeys, []);
+  assert.equal(state.checks.activeRed, null);
+  assert.deepEqual(state.quiet.pending.map((item) => item.key), ['checks:red:900:1']);
+  assert.equal(state.quiet.pending[0].firstSuppressedAt, '2026-12-17T17:00:00Z');
+
+  // 08:29 仍在窗内：继续只告警，待派发保留，首次抑制时间不变。
+  const later = runMainRedCheck({ env, statePath, runner: makeRunner(quietRoutes()).runner, now: SH_0829 });
+  assert.deepEqual(later.alerts, []);
+  assert.equal(later.suppressedAlerts.length, 1);
+  saveState(statePath, applyQuietSuppressed(loadState(statePath), later.suppressedAlerts, '2026-12-18T00:29:00Z'));
+  const kept = loadState(statePath);
+  assert.equal(kept.quiet.pending.length, 1);
+  assert.equal(kept.quiet.pending[0].firstSuppressedAt, '2026-12-17T17:00:00Z');
+  assert.equal(kept.quiet.pending[0].lastSuppressedAt, '2026-12-18T00:29:00Z');
+  assert.deepEqual(kept.checks.sentRedKeys, []);
+});
+
+test('quiet SC2: first round after the window re-dispatches a still-red main; a recovered main clears pending without dispatch', (t) => {
+  _resetProfileCacheForTests();
+  _resetGhFallbackLogForTests();
+  const { home, statePath } = makeHome(t);
+  const env = cleanEnv(home, { GH_BIN: 'gh', MIVO_MAIN_RED_QUIET_HOURS: '00:00-08:30' });
+
+  const night = runMainRedCheck({ env, statePath, runner: makeRunner(quietRoutes()).runner, now: SH_0100 });
+  saveState(statePath, applyQuietSuppressed(loadState(statePath), night.suppressedAlerts, '2026-12-17T17:00:00Z'));
+
+  // 08:30 白班首轮仍红：照常规划派发，打上 deferredFromQuiet，消息格式与白班一致。
+  const morning = runMainRedCheck({ env, statePath, runner: makeRunner(quietRoutes()).runner, now: SH_0830 });
+  assert.equal(morning.quietWindow.active, false);
+  assert.equal(morning.alerts.length, 1);
+  assert.equal(morning.alerts[0].kind, 'main_red');
+  assert.equal(morning.alerts[0].deferredFromQuiet, true);
+  assert.match(morning.alerts[0].message, /^\[事故\] Mivo main 变红 fdb209bc/);
+  assert.deepEqual(morning.suppressedAlerts, []);
+  assert.deepEqual(morning.quietPendingClear, []);
+  saveState(statePath, applyDeliveredAlerts(loadState(statePath), morning.alerts, '2026-12-18T00:30:00Z'));
+  const delivered = loadState(statePath);
+  assert.deepEqual(delivered.checks.sentRedKeys, ['900:1']);
+  assert.equal(delivered.checks.activeRed.runId, 900);
+  assert.deepEqual(delivered.quiet.pending, [], 'pending entry is removed once delivered');
+
+  // 下一轮仍红：照旧按运行号去重，不重复派发。
+  const again = runMainRedCheck({ env, statePath, runner: makeRunner(quietRoutes()).runner, now: SH_0830 });
+  assert.deepEqual(again.alerts, []);
+
+  // 另一份状态：夜里抑制后 main 已转绿，白班首轮不派发，只把待派发清掉。
+  const other = makeHome(t);
+  const env2 = cleanEnv(other.home, { GH_BIN: 'gh', MIVO_MAIN_RED_QUIET_HOURS: '00:00-08:30' });
+  const night2 = runMainRedCheck({ env: env2, statePath: other.statePath, runner: makeRunner(quietRoutes()).runner, now: SH_0100 });
+  saveState(other.statePath, applyQuietSuppressed(loadState(other.statePath), night2.suppressedAlerts, '2026-12-17T17:00:00Z'));
+  const recovered = runMainRedCheck({
+    env: env2,
+    statePath: other.statePath,
+    runner: makeRunner(quietRoutes({ runId: 901, conclusion: 'success', headSha: SHA_GREEN })).runner,
+    now: SH_0830,
+  });
+  assert.equal(recovered.checks.status, 'green');
+  assert.deepEqual(recovered.alerts, [], 'no green alert because the suppressed red was never dispatched');
+  assert.deepEqual(recovered.quietPendingClear, ['checks:red:900:1']);
+});
+
+test('quiet: GitHub read error after the window keeps pending instead of clearing it', (t) => {
+  _resetProfileCacheForTests();
+  _resetGhFallbackLogForTests();
+  const { home, statePath } = makeHome(t);
+  const env = cleanEnv(home, { GH_BIN: 'gh', MIVO_MAIN_RED_QUIET_HOURS: '00:00-08:30' });
+  const night = runMainRedCheck({ env, statePath, runner: makeRunner(quietRoutes()).runner, now: SH_0100 });
+  saveState(statePath, applyQuietSuppressed(loadState(statePath), night.suppressedAlerts, '2026-12-17T17:00:00Z'));
+
+  const broken = runMainRedCheck({
+    env,
+    statePath,
+    runner: makeRunner(quietRoutes({ checksError: new Error('gh api 502') })).runner,
+    now: SH_0830,
+  });
+  assert.equal(broken.checks.status, 'error');
+  assert.deepEqual(broken.alerts, []);
+  assert.deepEqual(broken.quietPendingClear, [], 'pending must survive a failed read');
+});
+
+test('quiet: cross-midnight window boundaries and time zone handling', () => {
+  const at = (iso, hours, tz) => evaluateQuietWindow({
+    env: { MIVO_MAIN_RED_QUIET_HOURS: hours, ...(tz ? { MIVO_MAIN_RED_TZ: tz } : {}) },
+    now: new Date(iso),
+  });
+  // 00:00-08:30（Asia/Shanghai 默认时区）：起点含、终点不含。
+  assert.equal(at('2026-12-17T23:59:00+08:00', '00:00-08:30').active, false);
+  assert.equal(at('2026-12-18T00:00:00+08:00', '00:00-08:30').active, true);
+  assert.equal(at('2026-12-18T08:29:59+08:00', '00:00-08:30').active, true);
+  assert.equal(at('2026-12-18T08:30:00+08:00', '00:00-08:30').active, false);
+  // 跨午夜 22:00-06:00。
+  assert.equal(at('2026-12-17T21:59:00+08:00', '22:00-06:00').active, false);
+  assert.equal(at('2026-12-17T22:00:00+08:00', '22:00-06:00').active, true);
+  assert.equal(at('2026-12-17T23:59:00+08:00', '22:00-06:00').active, true);
+  assert.equal(at('2026-12-18T00:00:00+08:00', '22:00-06:00').active, true);
+  assert.equal(at('2026-12-18T05:59:00+08:00', '22:00-06:00').active, true);
+  assert.equal(at('2026-12-18T06:00:00+08:00', '22:00-06:00').active, false);
+  assert.equal(at('2026-12-18T12:00:00+08:00', '22:00-06:00').active, false);
+  // 同一时刻按时区换算：上海 01:00 = UTC 17:00（前一天）。
+  assert.equal(at('2026-12-18T01:00:00+08:00', '00:00-08:30').localTime, '01:00');
+  assert.equal(at('2026-12-18T01:00:00+08:00', '00:00-08:30', 'UTC').active, false);
+  assert.equal(at('2026-12-18T01:00:00+08:00', '00:00-08:30', 'UTC').localTime, '17:00');
+  assert.equal(at('2026-12-18T01:00:00+08:00', '16:00-18:00', 'UTC').active, true);
+  // 单数字小时与空白也接受，并规范成 HH:MM。
+  assert.deepEqual(parseQuietHours(' 0:00 - 8:30 '), { startMinutes: 0, endMinutes: 510, label: '00:00-08:30' });
+});
+
+test('quiet: empty or invalid configuration falls back to normal dispatch with a warning and never throws', (t) => {
+  _resetProfileCacheForTests();
+  _resetGhFallbackLogForTests();
+
+  // 未配置：输出与原来完全一致（不带任何静默字段）。
+  const { home, statePath } = makeHome(t);
+  for (const hours of [undefined, '', '   ']) {
+    const env = cleanEnv(home, { GH_BIN: 'gh', ...(hours === undefined ? {} : { MIVO_MAIN_RED_QUIET_HOURS: hours }) });
+    const plan = runMainRedCheck({ env, statePath, runner: makeRunner(quietRoutes()).runner, now: SH_0100 });
+    assert.equal(plan.alerts.length, 1);
+    for (const key of ['quietWindow', 'suppressedAlerts', 'quietPendingClear', 'quietSummary', 'warnings']) {
+      assert.equal(Object.hasOwn(plan, key), false, `unconfigured plan must not carry ${key}`);
+    }
+  }
+
+  const invalid = [
+    ['abc', null, /MIVO_MAIN_RED_QUIET_HOURS 无效/],
+    ['25:00-08:30', null, /超出范围/],
+    ['00:00-08:60', null, /超出范围/],
+    ['08:30-08:30', null, /起止时刻相同/],
+    ['00:00-08:30-09:00', null, /格式须为 HH:MM-HH:MM/],
+    ['00:00-08:30', 'Mars/Olympus', /MIVO_MAIN_RED_TZ 无效/],
+  ];
+  for (const [hours, tz, pattern] of invalid) {
+    const env = cleanEnv(home, {
+      GH_BIN: 'gh',
+      MIVO_MAIN_RED_QUIET_HOURS: hours,
+      ...(tz ? { MIVO_MAIN_RED_TZ: tz } : {}),
+    });
+    let plan;
+    assert.doesNotThrow(() => {
+      plan = runMainRedCheck({ env, statePath, runner: makeRunner(quietRoutes()).runner, now: SH_0100 });
+    }, `config ${hours}/${tz} must not throw`);
+    assert.equal(plan.alerts.length, 1, `config ${hours}/${tz} must fall back to dispatch`);
+    assert.equal(plan.alerts[0].kind, 'main_red');
+    assert.deepEqual(plan.suppressedAlerts, []);
+    assert.equal(plan.quietWindow.active, false);
+    assert.equal(plan.warnings.length, 1);
+    assert.match(plan.warnings[0], pattern);
+    assert.match(plan.warnings[0], /照常派发/);
+  }
+
+  // 已损坏的 quiet 状态字段也不会让巡检崩溃。
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  fs.writeFileSync(statePath, JSON.stringify({ version: 1, checks: {}, nightly: {}, quiet: { pending: 'oops', lastSuppressedAt: 7 } }));
+  const env = cleanEnv(home, { GH_BIN: 'gh', MIVO_MAIN_RED_QUIET_HOURS: '00:00-08:30' });
+  const plan = runMainRedCheck({ env, statePath, runner: makeRunner(quietRoutes()).runner, now: SH_0100 });
+  assert.equal(plan.suppressedAlerts.length, 1);
+});
+
+function hhmm(minutes) {
+  const m = ((minutes % 1440) + 1440) % 1440;
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+}
+
+// 以当前 UTC 时刻为中心构造窗口，供 Python 端到端（子进程取真实时间）使用；两小时宽，跨午夜也成立。
+function windowAroundNow({ inside }) {
+  const now = new Date();
+  const minutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+  return inside
+    ? `${hhmm(minutes - 60)}-${hhmm(minutes + 60)}`
+    : `${hhmm(minutes + 120)}-${hhmm(minutes + 240)}`;
+}
+
+function writeQuietFixture(fixtureFile, opts) {
+  fs.writeFileSync(fixtureFile, JSON.stringify({ routes: quietRoutes(opts) }));
+}
+
+test('quiet SC1/SC2 via mivo-main-red-script.py: suppress without sessions.dispatch, then re-dispatch after the window', (t) => {
+  const { root, home, statePath } = makeHome(t);
+  const ghLog = path.join(root, 'gh.jsonl');
+  const fixtureFile = path.join(root, 'fixture.json');
+  const fakeGhApp = path.join(root, 'bin', 'gh-app');
+  writeQuietFixture(fixtureFile, {});
+  writeFakeGh(fakeGhApp, { logFile: ghLog, fixtureFile, requireApp: 'PraiseWatch' });
+  const base = { GH_APP_BIN: fakeGhApp, MIVO_MAIN_RED_STATE_FILE: statePath, MIVO_MAIN_RED_TZ: 'UTC' };
+
+  // 1) 窗内：零派发、退出 0、回执标注 quiet_window_suppressed，状态只记待派发。
+  const quiet = runPythonWithHost({
+    env: cleanEnv(home, { ...base, MIVO_MAIN_RED_QUIET_HOURS: windowAroundNow({ inside: true }) }),
+    dispatchResponder: 'ok',
+  });
+  assert.equal(quiet.returncode, 0, quiet.stderr);
+  assert.equal(quiet.dispatches.length, 0, 'sessions.dispatch must not be called inside quiet window');
+  const receipt1 = JSON.parse(quiet.complete.resultText);
+  assert.equal(receipt1.quiet_window_suppressed, true);
+  assert.deepEqual(receipt1.suppressed, ['checks:red:900:1']);
+  assert.deepEqual(receipt1.delivered, []);
+  assert.equal(receipt1.quietWindow.active, true);
+  assert.match(quiet.stderr, /只告警不派发/);
+  const s1 = loadState(statePath);
+  assert.deepEqual(s1.checks.sentRedKeys, []);
+  assert.equal(s1.checks.activeRed, null);
+  assert.deepEqual(s1.quiet.pending.map((item) => item.key), ['checks:red:900:1']);
+
+  // 2) 窗外首轮仍红：补派 1 条，待派发清空，按已派发去重。
+  const morning = runPythonWithHost({
+    env: cleanEnv(home, { ...base, MIVO_MAIN_RED_QUIET_HOURS: windowAroundNow({ inside: false }) }),
+    dispatchResponder: 'ok',
+  });
+  assert.equal(morning.returncode, 0, morning.stderr);
+  assert.equal(morning.dispatches.length, 1);
+  assert.equal(morning.dispatches[0].target_session_id, BUILD_SESSION);
+  assert.match(morning.dispatches[0].message, /^\[事故\] Mivo main 变红 fdb209bc/);
+  const receipt2 = JSON.parse(morning.complete.resultText);
+  assert.equal(receipt2.quiet_window_suppressed, false);
+  assert.deepEqual(receipt2.deferredDelivered, ['checks:red:900:1']);
+  const s2 = loadState(statePath);
+  assert.deepEqual(s2.checks.sentRedKeys, ['900:1']);
+  assert.deepEqual(s2.quiet.pending, []);
+});
+
+test('quiet SC2 via mivo-main-red-script.py: main recovered before the window ends clears pending and dispatches nothing', (t) => {
+  const { root, home, statePath } = makeHome(t);
+  const ghLog = path.join(root, 'gh.jsonl');
+  const fixtureFile = path.join(root, 'fixture.json');
+  const fakeGhApp = path.join(root, 'bin', 'gh-app');
+  writeQuietFixture(fixtureFile, {});
+  writeFakeGh(fakeGhApp, { logFile: ghLog, fixtureFile, requireApp: 'PraiseWatch' });
+  const base = { GH_APP_BIN: fakeGhApp, MIVO_MAIN_RED_STATE_FILE: statePath, MIVO_MAIN_RED_TZ: 'UTC' };
+
+  const quiet = runPythonWithHost({
+    env: cleanEnv(home, { ...base, MIVO_MAIN_RED_QUIET_HOURS: windowAroundNow({ inside: true }) }),
+    dispatchResponder: 'ok',
+  });
+  assert.equal(quiet.returncode, 0, quiet.stderr);
+  assert.equal(loadState(statePath).quiet.pending.length, 1);
+
+  writeQuietFixture(fixtureFile, { runId: 901, conclusion: 'success', headSha: SHA_GREEN });
+  const morning = runPythonWithHost({
+    env: cleanEnv(home, { ...base, MIVO_MAIN_RED_QUIET_HOURS: windowAroundNow({ inside: false }) }),
+    dispatchResponder: 'ok',
+  });
+  assert.equal(morning.returncode, 0, morning.stderr);
+  assert.equal(morning.dispatches.length, 0);
+  const receipt = JSON.parse(morning.complete.resultText);
+  assert.deepEqual(receipt.quietPendingCleared, ['checks:red:900:1']);
+  const state = loadState(statePath);
+  assert.deepEqual(state.quiet.pending, []);
+  assert.deepEqual(state.checks.sentRedKeys, []);
+  assert.equal(state.checks.activeRed, null);
+});
+
+test('quiet via mivo-main-red-script.py: invalid quiet hours exits 0, warns, and dispatches as before; unconfigured receipt is unchanged', (t) => {
+  const { root, home, statePath } = makeHome(t);
+  const ghLog = path.join(root, 'gh.jsonl');
+  const fixtureFile = path.join(root, 'fixture.json');
+  const fakeGhApp = path.join(root, 'bin', 'gh-app');
+  writeQuietFixture(fixtureFile, {});
+  writeFakeGh(fakeGhApp, { logFile: ghLog, fixtureFile, requireApp: 'PraiseWatch' });
+  const base = { GH_APP_BIN: fakeGhApp, MIVO_MAIN_RED_STATE_FILE: statePath };
+
+  const bad = runPythonWithHost({
+    env: cleanEnv(home, { ...base, MIVO_MAIN_RED_QUIET_HOURS: 'nightly please' }),
+    dispatchResponder: 'ok',
+  });
+  assert.equal(bad.returncode, 0, bad.stderr);
+  assert.equal(bad.dispatches.length, 1);
+  assert.match(bad.stderr, /MIVO_MAIN_RED_QUIET_HOURS 无效/);
+  const receipt = JSON.parse(bad.complete.resultText);
+  assert.equal(receipt.quiet_window_suppressed, false);
+  assert.equal(receipt.warnings.length, 1);
+  assert.deepEqual(loadState(statePath).checks.sentRedKeys, ['900:1']);
+
+  // 未配置：回执字段集合与原来一致。
+  const other = makeHome(t);
+  const plain = runPythonWithHost({
+    env: cleanEnv(other.home, { GH_APP_BIN: fakeGhApp, MIVO_MAIN_RED_STATE_FILE: other.statePath }),
+    dispatchResponder: 'ok',
+  });
+  assert.equal(plain.returncode, 0, plain.stderr);
+  assert.equal(plain.dispatches.length, 1);
+  const plainReceipt = JSON.parse(plain.complete.resultText);
+  assert.deepEqual(Object.keys(plainReceipt).sort(), [
+    'branch', 'checks', 'delivered', 'dispatchErrors', 'errors', 'nightly', 'planned', 'repo',
+  ]);
 });
