@@ -337,6 +337,7 @@ node --env-file=watchers/mivo/test.env --test watchers/mivo/*.test.mjs
   - 变红按「运行号 + 尝试号」去重，同一尝试连续多轮只发 1 次；同一运行重跑产生新尝试再次失败时会再发 1 次。
   - 之前报过 main 变红、现在最新一轮主检查成功时，发 1 条 `[事故] Mivo main 已转绿 <8 位提交号>`，之后不再重复。
   - 去重状态保存在 `<watcher home>/state/main-red.json`（可用 `MIVO_MAIN_RED_STATE_FILE` 覆盖），且**仅在 `sessions.dispatch` 返回成功回执后**才写入，投递失败时下一轮自动重发。
+- **夜间静默窗（可选，仅环境变量）**：设置 `MIVO_MAIN_RED_QUIET_HOURS=00:00-08:30`（起点含、终点不含，起点晚于终点表示跨午夜）与 `MIVO_MAIN_RED_TZ`（默认 `Asia/Shanghai`）后，窗内照常每轮巡检，但命中的告警不调用 `sessions.dispatch`，只在状态文件 `quiet.pending` 记为待派发、向 stderr 输出 1 行告警摘要，并在回执里标 `quiet_window_suppressed: true`；不写去重键、不算已派发。窗外首轮若仍红照常派发（回执 `deferredDelivered` 列出补派项），已转绿则清掉待派发、不派发。未设置时行为与回执完全不变；格式或时区非法时本轮不抑制、照常派发，并输出 1 行告警。干跑可用 `node bin/mivo-main-red.mjs check --state <临时文件> --now <ISO 时间>` 验证窗内外分支（`check` 只读、不派发）。
 - **只读身份**：通过 `bin/mivo-identity.mjs` 优先走 `gh-app --app PraiseWatch` 读 GitHub；`gh-app` 不存在或调用失败时退回个人 `gh`（清除 App `GH_TOKEN`），每轮只向 stderr 输出 1 行退回说明。
 
 ### 配置项（fail-closed）
@@ -350,6 +351,8 @@ node --env-file=watchers/mivo/test.env --test watchers/mivo/*.test.mjs
 | `mainRedNightlyWorkflow` | `MIVO_MAIN_RED_NIGHTLY_WORKFLOW` | 是 | `plugin-nightly.yml` |
 | `mainRedChecksWorkflow` | `MIVO_MAIN_RED_CHECKS_WORKFLOW` | 否 | `checks.yml` |
 | `mainRedBranch` | `MIVO_MAIN_RED_BRANCH` | 否 | `main` |
+| （仅环境变量） | `MIVO_MAIN_RED_QUIET_HOURS` | 否 | 不设即不静默；示例 `00:00-08:30` |
+| （仅环境变量） | `MIVO_MAIN_RED_TZ` | 否 | `Asia/Shanghai` |
 
 `profile.json` 片段示例（真实仓名与会话地址只写在部署机配置里，不入仓）：
 

@@ -3,7 +3,10 @@
 // - 检查 main 最新一轮主检查（event=push）与最新一轮 nightly；
 // - 运行结论失败，或运行还在跑但已有作业结论是 failure / timed_out / startup_failure 时判红；
 // - 按「运行号 + 尝试号」去重；之前报过 main 红、最新一轮主检查成功时产出转绿消息；
-// - 读 GitHub 走 gh-app --app PraiseWatch，不可用或报错时退回个人 gh 并只输出 1 行说明。
+// - 读 GitHub 走 gh-app --app PraiseWatch，不可用或报错时退回个人 gh 并只输出 1 行说明；
+// - 可选夜间静默窗（MIVO_MAIN_RED_QUIET_HOURS，如 00:00-08:30；时区 MIVO_MAIN_RED_TZ，默认 Asia/Shanghai）：
+//   窗内本轮告警全部挪到 suppressedAlerts、alerts 置空，由调用方记为待派发（不算已派发）；
+//   窗外首轮仍红就照常派发，已转绿就清掉待派发记录。配置缺省或非法时不抑制，只带一条 warning。
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -19,8 +22,96 @@ import {
 
 export const FAILURE_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure']);
 export const SOURCE_LABEL = '兜底巡检';
+export const QUIET_HOURS_ENV = 'MIVO_MAIN_RED_QUIET_HOURS';
+export const QUIET_TZ_ENV = 'MIVO_MAIN_RED_TZ';
+export const DEFAULT_QUIET_TZ = 'Asia/Shanghai';
 const MAX_SENT_KEYS = 100;
+const MAX_QUIET_PENDING = 100;
 const DEFAULT_GH_TIMEOUT_MS = 15000;
+const QUIET_HOURS_RE = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/;
+
+// 夜间静默窗：`HH:MM-HH:MM`，起点含、终点不含，起点晚于终点表示跨午夜（如 00:00-08:30、22:00-06:00）。
+// 未配置返回 null；格式非法返回 { error }，调用方回退为不抑制并记一条告警。
+export function parseQuietHours(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return null;
+  const match = text.match(QUIET_HOURS_RE);
+  if (!match) return { error: `格式须为 HH:MM-HH:MM，实际是 ${JSON.stringify(text)}` };
+  const [startH, startM, endH, endM] = match.slice(1).map(Number);
+  if (startH > 23 || endH > 23 || startM > 59 || endM > 59) {
+    return { error: `时刻超出范围（小时 0-23，分钟 0-59），实际是 ${JSON.stringify(text)}` };
+  }
+  const startMinutes = startH * 60 + startM;
+  const endMinutes = endH * 60 + endM;
+  if (startMinutes === endMinutes) return { error: `起止时刻相同，无法判定窗口，实际是 ${JSON.stringify(text)}` };
+  const pad = (n) => String(n).padStart(2, '0');
+  return {
+    startMinutes,
+    endMinutes,
+    label: `${pad(startH)}:${pad(startM)}-${pad(endH)}:${pad(endM)}`,
+  };
+}
+
+export function minutesInTimeZone(now, timeZone) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now);
+  const hour = Number(parts.find((part) => part.type === 'hour')?.value);
+  const minute = Number(parts.find((part) => part.type === 'minute')?.value);
+  if (!Number.isInteger(hour) || !Number.isInteger(minute)) {
+    throw new Error(`无法换算时区 ${timeZone} 的当前时刻`);
+  }
+  return (hour % 24) * 60 + minute;
+}
+
+export function minutesInWindow(minutes, { startMinutes, endMinutes }) {
+  if (startMinutes < endMinutes) return minutes >= startMinutes && minutes < endMinutes;
+  return minutes >= startMinutes || minutes < endMinutes;
+}
+
+// 判定当前是否处于夜间静默窗。任何配置问题都回退为不抑制（active=false）并带 warning，绝不抛异常。
+export function evaluateQuietWindow({ env = process.env, now = new Date() } = {}) {
+  const rawHours = String(env?.[QUIET_HOURS_ENV] ?? '').trim();
+  const rawTz = String(env?.[QUIET_TZ_ENV] ?? '').trim();
+  const result = {
+    configured: false,
+    active: false,
+    window: null,
+    timeZone: rawTz || DEFAULT_QUIET_TZ,
+    localTime: null,
+    warning: null,
+  };
+  if (!rawHours) return result;
+  try {
+    const parsed = parseQuietHours(rawHours);
+    if (!parsed || parsed.error) {
+      result.warning = `${QUIET_HOURS_ENV} 无效（${parsed?.error ?? '未知错误'}），本轮不启用夜间静默，照常派发`;
+      return result;
+    }
+    const timeZone = result.timeZone;
+    let minutes;
+    try {
+      minutes = minutesInTimeZone(now, timeZone);
+    } catch (error) {
+      result.warning = `${QUIET_TZ_ENV} 无效（${JSON.stringify(timeZone)}：${error.message}），本轮不启用夜间静默，照常派发`;
+      return result;
+    }
+    const pad = (n) => String(n).padStart(2, '0');
+    result.configured = true;
+    result.window = parsed.label;
+    result.localTime = `${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`;
+    result.active = minutesInWindow(minutes, parsed);
+    return result;
+  } catch (error) {
+    result.configured = false;
+    result.active = false;
+    result.warning = `夜间静默窗判定出错（${error?.message ?? error}），本轮不启用夜间静默，照常派发`;
+    return result;
+  }
+}
 
 export function defaultStatePath(env = process.env) {
   const explicit = String(env?.MIVO_MAIN_RED_STATE_FILE ?? '').trim();
@@ -39,7 +130,35 @@ export function emptyState() {
     nightly: {
       sentRedKeys: [],
     },
+    // 夜间静默窗内被抑制、尚未派发的告警。与 sentRedKeys / activeRed 分开存，不算「已派发」。
+    quiet: {
+      pending: [],
+      lastSuppressedAt: null,
+    },
   };
+}
+
+function normalizeQuietPending(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const key = String(item.key ?? '').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      key,
+      kind: String(item.kind ?? ''),
+      track: String(item.track ?? ''),
+      runId: item.runId ?? null,
+      attempt: item.attempt ?? null,
+      headSha: item.headSha ?? null,
+      firstSuppressedAt: item.firstSuppressedAt ?? null,
+      lastSuppressedAt: item.lastSuppressedAt ?? null,
+    });
+  }
+  return out.slice(-MAX_QUIET_PENDING);
 }
 
 function normalizeState(raw) {
@@ -47,6 +166,7 @@ function normalizeState(raw) {
   if (!raw || typeof raw !== 'object') return base;
   const checks = raw.checks && typeof raw.checks === 'object' ? raw.checks : {};
   const nightly = raw.nightly && typeof raw.nightly === 'object' ? raw.nightly : {};
+  const quiet = raw.quiet && typeof raw.quiet === 'object' ? raw.quiet : {};
   return {
     version: 1,
     checks: {
@@ -56,6 +176,10 @@ function normalizeState(raw) {
     },
     nightly: {
       sentRedKeys: Array.isArray(nightly.sentRedKeys) ? nightly.sentRedKeys.map(String).slice(-MAX_SENT_KEYS) : [],
+    },
+    quiet: {
+      pending: normalizeQuietPending(quiet.pending),
+      lastSuppressedAt: typeof quiet.lastSuppressedAt === 'string' ? quiet.lastSuppressedAt : null,
     },
   };
 }
@@ -475,7 +599,69 @@ export function applyDeliveredAlerts(state, deliveredAlerts, nowIso = new Date()
       }
     }
   }
+  const deliveredKeys = new Set(
+    deliveredAlerts.filter((alert) => alert && typeof alert === 'object' && alert.key).map((alert) => String(alert.key)),
+  );
+  if (deliveredKeys.size > 0) {
+    next.quiet.pending = next.quiet.pending.filter((item) => !deliveredKeys.has(item.key));
+  }
   return next;
+}
+
+// 静默窗内被抑制的告警记为「待派发」：只写 quiet.pending，不动 sentRedKeys / activeRed，
+// 所以窗外首轮同一事件仍会照常规划并派发。
+export function applyQuietSuppressed(state, suppressedAlerts, nowIso = new Date().toISOString()) {
+  const next = normalizeState(state);
+  if (!Array.isArray(suppressedAlerts) || suppressedAlerts.length === 0) return next;
+  const byKey = new Map(next.quiet.pending.map((item) => [item.key, item]));
+  for (const alert of suppressedAlerts) {
+    if (!alert || typeof alert !== 'object') continue;
+    const key = String(alert.key ?? '').trim();
+    if (!key) continue;
+    const existing = byKey.get(key);
+    byKey.set(key, {
+      key,
+      kind: String(alert.kind ?? ''),
+      track: String(alert.track ?? ''),
+      runId: alert.runId ?? null,
+      attempt: alert.attempt ?? null,
+      headSha: alert.headSha ?? null,
+      firstSuppressedAt: existing?.firstSuppressedAt ?? nowIso,
+      lastSuppressedAt: nowIso,
+    });
+  }
+  next.quiet.pending = normalizeQuietPending([...byKey.values()]);
+  next.quiet.lastSuppressedAt = nowIso;
+  return next;
+}
+
+export function clearQuietPending(state, keys) {
+  const next = normalizeState(state);
+  if (!Array.isArray(keys) || keys.length === 0) return next;
+  const drop = new Set(keys.map(String));
+  next.quiet.pending = next.quiet.pending.filter((item) => !drop.has(item.key));
+  return next;
+}
+
+// 窗外：本轮会派发的告警里，之前被静默抑制过的打上 deferredFromQuiet；
+// 待派发记录里本轮不再需要派发的（已转绿或已被其他运行取代）列入 quietPendingClear，读取出错的轨道不清。
+export function settleQuietPending({ state, alerts, erroredTracks = [] }) {
+  const normalized = normalizeState(state);
+  const pending = normalized.quiet.pending;
+  if (pending.length === 0) return { alerts, quietPendingClear: [] };
+  const pendingKeys = new Set(pending.map((item) => item.key));
+  const plannedKeys = new Set(alerts.map((alert) => alert.key));
+  const errored = new Set(erroredTracks);
+  const marked = alerts.map((alert) => (pendingKeys.has(alert.key) ? { ...alert, deferredFromQuiet: true } : alert));
+  const quietPendingClear = pending
+    .filter((item) => !plannedKeys.has(item.key) && !errored.has(item.track))
+    .map((item) => item.key);
+  return { alerts: marked, quietPendingClear };
+}
+
+export function formatQuietSummary({ quietWindow, suppressedAlerts }) {
+  const keys = suppressedAlerts.map((alert) => alert.key).join(', ');
+  return `夜间静默窗 ${quietWindow.window}（${quietWindow.timeZone}，当前 ${quietWindow.localTime}）内命中 ${suppressedAlerts.length} 条告警，只告警不派发，记为待派发：${keys}`;
 }
 
 export function runMainRedCheck({
@@ -484,6 +670,7 @@ export function runMainRedCheck({
   runner = execFileSync,
   timeoutMs = DEFAULT_GH_TIMEOUT_MS,
   log,
+  now = new Date(),
 } = {}) {
   const config = mainRedConfig(env);
   const state = loadState(statePath);
@@ -522,14 +709,14 @@ export function runMainRedCheck({
     errors.push({ track: 'nightly', error: message });
   }
 
-  const alerts = planAlerts({
+  const planned = planAlerts({
     repo: config.repo,
     checksResult,
     nightlyResult,
     state,
   });
 
-  return {
+  const plan = {
     repo: config.repo,
     branch: config.branch,
     buildSession: config.buildSession,
@@ -538,14 +725,43 @@ export function runMainRedCheck({
     statePath,
     checks: checksResult,
     nightly: nightlyResult,
-    alerts,
+    alerts: planned,
     errors,
   };
+
+  // 未配置静默窗且没有遗留待派发记录时，输出与原来逐字段一致。
+  const quietWindow = evaluateQuietWindow({ env, now });
+  const hasPending = state.quiet.pending.length > 0;
+  if (!quietWindow.configured && !quietWindow.warning && !hasPending) return plan;
+
+  const warnings = quietWindow.warning ? [quietWindow.warning] : [];
+  if (quietWindow.active) {
+    // 静默窗内：一条都不派发，全部挪到 suppressedAlerts，由调用方记为待派发。
+    plan.alerts = [];
+    plan.suppressedAlerts = planned;
+    plan.quietPendingClear = [];
+    if (planned.length > 0) {
+      plan.quietSummary = formatQuietSummary({ quietWindow, suppressedAlerts: planned });
+    }
+  } else {
+    const settled = settleQuietPending({
+      state,
+      alerts: planned,
+      erroredTracks: errors.map((item) => item.track),
+    });
+    plan.alerts = settled.alerts;
+    plan.suppressedAlerts = [];
+    plan.quietPendingClear = settled.quietPendingClear;
+  }
+  plan.quietWindow = quietWindow;
+  plan.warnings = warnings;
+  return plan;
 }
 
 function parseCliArgs(argv) {
   let command = 'check';
   let statePath = null;
+  let now = null;
   const args = [...argv];
   let i = 0;
   if (args[0] && !args[0].startsWith('-')) {
@@ -558,20 +774,50 @@ function parseCliArgs(argv) {
       i += 2;
       continue;
     }
+    // --now 只供干跑验证静默窗内外分支（check 本身只读、不派发）。
+    if (args[i] === '--now' && i + 1 < args.length) {
+      const parsed = new Date(args[i + 1]);
+      if (Number.isNaN(parsed.getTime())) throw new Error(`--now 不是合法时间：${args[i + 1]}`);
+      now = parsed;
+      i += 2;
+      continue;
+    }
     throw new Error(`未知参数：${args[i]}`);
   }
-  if (command !== 'check' && command !== 'record') {
-    throw new Error(`未知子命令「${command}」，只支持 check 或 record`);
+  if (command !== 'check' && command !== 'record' && command !== 'record-quiet') {
+    throw new Error(`未知子命令「${command}」，只支持 check、record 或 record-quiet`);
   }
-  return { command, statePath };
+  if (now && command !== 'check') throw new Error('--now 只能用于 check');
+  return { command, statePath, now };
 }
 
 function main(argv = process.argv.slice(2)) {
-  const { command, statePath } = parseCliArgs(argv);
+  const { command, statePath, now } = parseCliArgs(argv);
   const resolvedStatePath = statePath || defaultStatePath(process.env);
   if (command === 'check') {
-    const plan = runMainRedCheck({ env: process.env, statePath: resolvedStatePath });
+    const plan = runMainRedCheck({ env: process.env, statePath: resolvedStatePath, ...(now ? { now } : {}) });
     process.stdout.write(`${JSON.stringify(plan)}\n`);
+    return;
+  }
+  if (command === 'record-quiet') {
+    // 静默窗内被抑制的告警记为待派发（suppressed），窗外不再需要派发的待派发记录清掉（clear）。
+    const raw = fs.readFileSync(0, 'utf8').trim();
+    const payload = raw ? JSON.parse(raw) : {};
+    const suppressed = payload?.suppressed ?? [];
+    const clear = payload?.clear ?? [];
+    if (!Array.isArray(suppressed) || !Array.isArray(clear)) {
+      throw new Error('record-quiet 输入必须是包含 suppressed / clear 数组的对象');
+    }
+    const current = loadState(resolvedStatePath);
+    const updated = clearQuietPending(applyQuietSuppressed(current, suppressed), clear);
+    const saved = saveState(resolvedStatePath, updated);
+    process.stdout.write(`${JSON.stringify({
+      ok: true,
+      statePath: resolvedStatePath,
+      suppressed: suppressed.length,
+      cleared: clear.length,
+      pending: saved.quiet.pending.map((item) => item.key),
+    })}\n`);
     return;
   }
   // record：仅在 sessions.dispatch 确认送达后由调用方触发写状态
